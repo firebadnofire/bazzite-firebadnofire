@@ -2,49 +2,35 @@
 
 set -Eeuo pipefail
 
+registry_origin() {
+    python3 "$(dirname -- "${BASH_SOURCE[0]}")/registry-origin.py" \
+        "${IMAGE_REGISTRY}" "${REGISTRY_ORIGIN_HOST}" "$@"
+}
+
 verify_registry_transport() {
-    local origin_addresses daemon_address job_addresses headers proxy
-
-    origin_addresses="$(getent ahostsv4 "${REGISTRY_ORIGIN_HOST}" | awk '{print $1}' | sort -u)" || {
-        echo "error: DNS lookup failed for origin ${REGISTRY_ORIGIN_HOST}" >&2
-        return 1
-    }
-
-    # The bind source is resolved by the remote daemon, so this reads DinD's
-    # own hosts file, even when the Actions job has a different mount namespace.
-    daemon_address="$(docker run --rm --network none \
-        --mount type=bind,source=/etc/hosts,target=/daemon-hosts,readonly \
-        "${CI_GC_LOCK_IMAGE}" awk -v host="${IMAGE_REGISTRY}" '
-            { sub(/#.*/, ""); for (i=2; i<=NF; i++) if ($i == host) print $1 }
-        ' /daemon-hosts)" || return
-    job_addresses="$(getent ahostsv4 "${IMAGE_REGISTRY}" | awk '{print $1}' | sort -u)" || job_addresses=
-    echo "Expected origin IPv4 (${REGISTRY_ORIGIN_HOST}): ${origin_addresses//$'\n'/, }"
-    local observed="${daemon_address//$'\n'/, }"
-    echo "Observed DinD hosts mapping (${IMAGE_REGISTRY}): ${observed:-missing}"
-    job_addresses="${job_addresses//$'\n'/, }"
-    echo "Observed job DNS (${IMAGE_REGISTRY}): ${job_addresses:-unresolved}"
-    if [[ ! "${daemon_address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-        ! grep -Fxq -- "${daemon_address}" <<<"${origin_addresses}"; then
-        echo "error: configure DinD extra_hosts for ${IMAGE_REGISTRY} with one current IPv4 address of ${REGISTRY_ORIGIN_HOST}" >&2
-        return 1
-    fi
-
-    proxy="$(docker info --format '{{.HTTPSProxy}}')" || return
-    if [[ -n "${proxy}" ]]; then
-        echo "error: remove the HTTPS proxy from the dedicated DinD daemon for direct registry publication" >&2
-        return 1
-    fi
-
-    headers="$(curl --silent --show-error --noproxy '*' --connect-timeout 10 --max-time 30 \
-        --resolve "${IMAGE_REGISTRY}:443:${daemon_address}" --dump-header - \
-        --output /dev/null --write-out '%{http_code}' "https://${IMAGE_REGISTRY}/v2/")" || return
+    local headers
+    headers="$(registry_origin curl --silent --show-error --connect-timeout 10 --max-time 30 \
+        --dump-header - --output /dev/null --write-out '%{http_code}' "https://${IMAGE_REGISTRY}/v2/")" || return
     if [[ "${headers##*$'\n'}" != 401 ]] ||
         grep -Eiq '^(cf-ray|location):' <<<"${headers}" ||
         ! grep -Fiq "www-authenticate: Bearer realm=\"https://${IMAGE_REGISTRY}/v2/token\",service=\"container_registry\"" <<<"${headers}"; then
         echo "error: direct origin did not return the expected canonical Forgejo registry challenge" >&2
         return 1
     fi
-    echo "Registry origin passed TLS and Bearer challenge checks for ${IMAGE_REGISTRY} at ${daemon_address}"
+}
+
+login_to_origin() {
+    registry_operation false skopeo login --tls-verify=true --authfile "${DOCKER_CONFIG}/config.json" \
+        --username "${REGISTRY_USERNAME}" --password-stdin "${IMAGE_REGISTRY}"
+}
+
+origin_copy() {
+    registry_operation true skopeo copy --authfile "${DOCKER_CONFIG}/config.json" "$@"
+}
+
+origin_digest() {
+    registry_operation true skopeo inspect --raw --authfile "${DOCKER_CONFIG}/config.json" "docker://$1" |
+        sha256sum | awk '{print "sha256:" $1}'
 }
 
 report_publish_failure() {
@@ -81,21 +67,23 @@ report_publish_failure() {
 classify_registry_failure() {
     local message="${1,,}"
     case "${message}" in
-        *"413 payload"*|*"413 request"*|*"status code: 413"*|*"status: 413"*)
+        *"413 payload"*|*"413 request"*|*"status code: 413"*|*"status code 413"*|*"statuscode: 413"*|*"status: 413"*)
             echo 'upload size restriction (HTTP 413)' ;;
-        *"401 unauthorized"*|*"status code: 401"*|*"status: 401"*|*"unauthorized:"*|*"authentication required"*)
+        *"401 unauthorized"*|*"status code: 401"*|*"status code 401"*|*"statuscode: 401"*|*"status: 401"*|*"unauthorized:"*|*"authentication required"*)
             echo 'authentication failure (check the registry credentials)' ;;
-        *"403 forbidden"*|*"status code: 403"*|*"status: 403"*|*"denied:"*|*"insufficient_scope"*)
+        *"redirect to a different host or port"*)
+            echo 'origin transport rejected a cross-host redirect' ;;
+        *"403 forbidden"*|*"status code: 403"*|*"status code 403"*|*"statuscode: 403"*|*"status: 403"*|*"denied:"*|*"insufficient_scope"*)
             echo 'authorization failure (check package scope and namespace permissions)' ;;
-        *"429 too many requests"*|*"status code: 429"*|*"status: 429"*|*"toomanyrequests:"*)
+        *"429 too many requests"*|*"status code: 429"*|*"status code 429"*|*"statuscode: 429"*|*"status: 429"*|*"toomanyrequests:"*)
             echo 'rate limiting (HTTP 429)' ;;
         *"no space left on device"*|*"disk quota exceeded"*)
             echo 'local storage exhaustion' ;;
         *"x509:"*|*"certificate"*|*"tls:"*)
             echo 'TLS failure' ;;
-        *"no such host"*|*"could not resolve host"*|*"temporary failure in name resolution"*|*"server misbehaving"*)
+        *"dns lookup failed"*|*"no such host"*|*"could not resolve host"*|*"temporary failure in name resolution"*|*"server misbehaving"*)
             echo 'DNS failure' ;;
-        *"deadline exceeded"*|*"timeout"*|*"timed out"*|*"connection reset"*|*"connection refused"*|*"broken pipe"*|*" eof")
+        *"origin connection interrupted"*|*"deadline exceeded"*|*"timeout"*|*"timed out"*|*"connection reset"*|*"connection refused"*|*"broken pipe"*|*" eof")
             echo 'connection interruption or timeout' ;;
         *)
             if [[ "${message}" =~ (^|[^[:alnum:]])5[0-9][0-9]([[:space:]]|$) ]]; then
@@ -106,6 +94,14 @@ classify_registry_failure() {
     esac
 }
 
+run_registry_command() {
+    if [[ "$1" == skopeo ]]; then
+        registry_origin "$@"
+    else
+        "$@"
+    fi
+}
+
 registry_operation() {
     local retry="$1"
     shift
@@ -113,7 +109,10 @@ registry_operation() {
     error_file="$(mktemp)" || return
 
     while true; do
-        if "$@" 2>"${error_file}"; then
+        if run_registry_command "$@" 2>"${error_file}"; then
+            if [[ "$1" == skopeo ]]; then
+                grep -E '^Registry TLS connection to [a-zA-Z0-9.-]+ at [0-9.]+:443$' "${error_file}" >&2 || :
+            fi
             rm -f -- "${error_file}"
             return 0
         else
@@ -135,16 +134,19 @@ registry_operation() {
 }
 
 push_reference() {
-    local reference="$1"
-    local status
-
-    echo "Pushing ${reference} at $(date --utc +%Y-%m-%dT%H:%M:%SZ)"
-    if registry_operation true docker push "${reference}"; then
+    local local_image="$1"
+    local reference="$2"
+    local archive status
+    archive="$(mktemp -d)" || return
+    if docker save --output "${archive}/image.tar" "${local_image}" &&
+        origin_copy "docker-archive:${archive}/image.tar" "docker://${reference}"; then
+        rm -rf -- "${archive}"
         return 0
     else
         status="$?"
     fi
-    report_publish_failure "docker push" "${reference}"
+    rm -rf -- "${archive}"
+    report_publish_failure "image export or origin upload" "${reference}"
     return "${status}"
 }
 

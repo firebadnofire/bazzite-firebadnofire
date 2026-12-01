@@ -54,7 +54,8 @@ jobs:
             python3-toml \
             python3-yaml \
             ripgrep \
-            shellcheck
+            shellcheck \
+            skopeo
 
       - name: Check out the exact triggering revision
         shell: bash
@@ -135,7 +136,7 @@ jobs:
         shell: bash
         run: bash scripts/validate-static.sh
 
-      - name: Verify direct registry transport in DinD
+      - name: Verify direct registry transport
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
@@ -360,8 +361,10 @@ jobs:
           : "${REGISTRY_USERNAME:?REGISTRY_USERNAME is not configured}"
           : "${REGISTRY_TOKEN:?configure the REGISTRY_TOKEN repository secret with write:package scope}"
           source scripts/oci-publication.sh
-          printf '%s' "${REGISTRY_TOKEN}" | registry_operation false docker login "${IMAGE_REGISTRY}" \
-            --username "${REGISTRY_USERNAME}" --password-stdin
+          DOCKER_CONFIG="$(mktemp -d "${RUNNER_TEMP:-/tmp}/forgejo-registry.XXXXXXXX")"
+          export DOCKER_CONFIG
+          printf 'DOCKER_CONFIG=%s\n' "${DOCKER_CONFIG}" >> "${GITHUB_ENV}"
+          printf '%s' "${REGISTRY_TOKEN}" | login_to_origin
 
       - name: Push the commit traceability tag and resolve its canonical digest
         id: publish
@@ -389,8 +392,7 @@ jobs:
             exit 1
           fi
 
-          docker tag "${LOCAL_IMAGE}" "${image_ref}:${traceability_tag}"
-          if ! push_reference "${image_ref}:${traceability_tag}"; then
+          if ! push_reference "${LOCAL_IMAGE}" "${image_ref}:${traceability_tag}"; then
             echo "error: registry push failed for ${image_ref}:${traceability_tag}" >&2
             exit 1
           fi
@@ -469,8 +471,8 @@ jobs:
           [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "immutable_tag=${immutable_tag}" >> "${GITHUB_OUTPUT}"
           for tag in "${tags[@]}"; do
-            docker tag "${LOCAL_IMAGE}" "${PUBLISHED_IMAGE}:${tag}"
-            if ! push_reference "${PUBLISHED_IMAGE}:${tag}"; then
+            if ! origin_copy --preserve-digests "docker://${PUBLISHED_IMAGE}@${DIGEST}" \
+              "docker://${PUBLISHED_IMAGE}:${tag}"; then
               echo "error: registry push failed for ${PUBLISHED_IMAGE}:${tag}" >&2
               exit 1
             fi
@@ -541,12 +543,9 @@ jobs:
               return 1
             fi
 
-            if ! docker tag "${LOCAL_IMAGE}" "${ghcr_image}:${TRACEABILITY_TAG}"; then
-              echo "error: could not tag the local image for GHCR" >&2
-              return 1
-            fi
-            if ! docker push "${ghcr_image}:${TRACEABILITY_TAG}"; then
-              echo "error: GHCR traceability-tag push failed" >&2
+            if ! skopeo copy --preserve-digests --authfile "${DOCKER_CONFIG}/config.json" \
+              "docker://${IMAGE_REGISTRY}/${IMAGE_PATH}@${DIGEST}" "docker://${ghcr_image}:${TRACEABILITY_TAG}"; then
+              echo "error: GHCR traceability-tag copy failed" >&2
               return 1
             fi
 
@@ -575,12 +574,9 @@ jobs:
             fi
 
             for tag in "${IMMUTABLE_TAG}" stable; do
-              if ! docker tag "${LOCAL_IMAGE}" "${ghcr_image}:${tag}"; then
-                echo "error: could not tag the local image as ${ghcr_image}:${tag}" >&2
-                return 1
-              fi
-              if ! docker push "${ghcr_image}:${tag}"; then
-                echo "error: GHCR push failed for ${ghcr_image}:${tag}" >&2
+              if ! skopeo copy --preserve-digests --authfile "${DOCKER_CONFIG}/config.json" \
+                "docker://${ghcr_image}@${DIGEST}" "docker://${ghcr_image}:${tag}"; then
+                echo "error: GHCR tag copy failed for ${ghcr_image}:${tag}" >&2
                 return 1
               fi
             done
@@ -681,6 +677,9 @@ jobs:
               echo "warning: logout failed for ${registry} after the job completed" >&2
             fi
           done
+          if [[ "${DOCKER_CONFIG:-}" == "${RUNNER_TEMP:-/tmp}/forgejo-registry."* ]]; then
+            rm -rf -- "${DOCKER_CONFIG}"
+          fi
 
       - name: Release shared CI cleanup lease
         if: always()

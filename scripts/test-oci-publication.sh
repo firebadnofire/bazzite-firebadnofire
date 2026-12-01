@@ -12,10 +12,8 @@ cat >"${fake_bin}/docker" <<'SH'
 #!/usr/bin/bash
 set -Eeuo pipefail
 case "${1:-}" in
-    push)
-        echo attempt >> "${FAKE_ATTEMPTS}"
-        printf '%s\n' "${FAKE_PUSH_ERROR:-}" >&2
-        exit "${FAKE_PUSH_STATUS:-0}"
+    save)
+        touch "$3"
         ;;
     info)
         echo "Docker daemon reachable: ID=fake"
@@ -32,6 +30,12 @@ case "${1:-}" in
         ;;
 esac
 SH
+cat >"${fake_bin}/skopeo" <<'SH'
+#!/usr/bin/bash
+echo attempt >> "${FAKE_ATTEMPTS}"
+printf '%s\n' "${FAKE_PUSH_ERROR:-}" >&2
+exit "${FAKE_PUSH_STATUS:-0}"
+SH
 cat >"${fake_bin}/curl" <<'SH'
 #!/usr/bin/bash
 printf '401'
@@ -41,11 +45,13 @@ cat >"${fake_bin}/getent" <<'SH'
 printf '127.0.0.1 STREAM registry.invalid\n'
 SH
 printf '#!/usr/bin/bash\nexit 0\n' >"${fake_bin}/sleep"
-chmod 0755 "${fake_bin}/sleep" "${fake_bin}/docker" "${fake_bin}/curl" "${fake_bin}/getent"
+chmod 0755 "${fake_bin}/skopeo" "${fake_bin}/sleep" "${fake_bin}/docker" "${fake_bin}/curl" "${fake_bin}/getent"
 
 export PATH="${fake_bin}:${PATH}"
 export IMAGE_REGISTRY=registry.invalid
 source "${root}/scripts/oci-publication.sh"
+export DOCKER_CONFIG="${fake_bin}"
+registry_origin() { "$@"; }
 
 log_file="${fake_bin}/log"
 export FAKE_ATTEMPTS="${fake_bin}/attempts"
@@ -53,13 +59,13 @@ readonly log_file
 
 export FAKE_PUSH_STATUS=42
 status=0
-push_reference registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
+push_reference localhost/source:test registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
 [[ "${status}" -eq 42 ]] || {
-    echo "error: push_reference did not preserve docker push status 42" >&2
+    echo "error: push_reference did not preserve skopeo copy status 42" >&2
     exit 1
 }
 for expected in \
-    "docker push returned status 42" \
+    "skopeo copy returned status 42" \
     "Docker daemon reachable" \
     "Registry /v2/ unauthenticated HTTP status: 401"; do
     grep -Fq "${expected}" "${log_file}" || {
@@ -78,7 +84,7 @@ for scenario in '413 Payload Too Large' '503 Service Unavailable'; do
     : >"${FAKE_ATTEMPTS}"
     export FAKE_PUSH_ERROR="unexpected status from PUT request to https://registry.invalid/upload?secret=private: ${scenario}"
     status=0
-    push_reference registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
+    push_reference localhost/source:test registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
     [[ "${status}" -eq 42 ]]
     if [[ "${scenario}" == 413* ]]; then
         [[ "$(wc -l <"${FAKE_ATTEMPTS}")" -eq 1 ]]

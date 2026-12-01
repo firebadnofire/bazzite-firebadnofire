@@ -685,70 +685,37 @@ signature again. Publishing, digest resolution, signing, verification, and tag
 consistency all fail closed. Do not trust a build until its complete workflow is
 green and independent verification succeeds.
 
-Docker publishes to the canonical image name over a direct origin connection.
-On the dedicated runner host, edit
-`/home/william/docker/forgejo-runner/docker-compose.yml`. Add this entry
-under the existing `services.docker-in-docker` service, merging it into
-`extra_hosts` if that key already exists.
+DinD builds and loads the image locally. Skopeo in the job exports and
+publishes the inspected image via a temporary Docker archive. The publishing
+step needs space for that archive and Skopeo's working files. It authenticates
+with the existing `REGISTRY_TOKEN` over a job-local HTTPS CONNECT tunnel.
+The tunnel resolves `mainsrv.archuser.org` at runtime and connects there,
+while Skopeo verifies the certificate for `pubcode.archuser.org`. Both
+relative upload URLs and absolute URLs on that canonical host stay on the
+origin route. Cross-host HTTPS redirects are rejected by the tunnel. No
+Compose hosts mapping or BuildKit DNS change is required.
 
-```yaml
-    extra_hosts:
-      - "pubcode.archuser.org=${FORGEJO_REGISTRY_ORIGIN_IPV4:?resolve mainsrv.archuser.org first}"
-```
+Buildx and Cosign resolve and verify the image through the public endpoint.
+Once signed, the immutable and stable tags are copied by digest. GHCR is
+mirrored from the canonical digest with digest preservation, then signed and
+verified with its existing credentials.
 
-From the runner host, resolve and export the address before applying Compose.
-Save the same setting in the deployment's local Compose `.env` if Compose is
-also invoked by unattended maintenance. Refresh it and recreate DinD when
-origin DNS changes. Apply during an idle runner window.
-
-```bash
-cd /home/william/docker/forgejo-runner
-origin_ips="$(getent ahostsv4 mainsrv.archuser.org | awk '{print $1}' | sort -u)"
-[[ "${origin_ips}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
-  export FORGEJO_REGISTRY_ORIGIN_IPV4="${origin_ips}" &&
-  docker compose config --quiet &&
-  docker compose up -d --no-deps --force-recreate docker-in-docker &&
-  docker compose exec -T docker-in-docker grep -w pubcode.archuser.org /etc/hosts
-```
-
-Keep DinD's HTTPS proxy unset. The job prints the advertised origin IPv4
-addresses, the daemon's observed hosts mapping, and the job's public DNS
-addresses. The job and DinD have separate hosts files even though they share
-a network namespace. The Docker API can set hosts entries for containers it
-creates, while the registry uploader lives in the already-running daemon.
-Provision the daemon's mapping through Compose so a CI job does not mutate
-shared runner state. Buildx loads the build into Docker and Docker performs
-the subsequent blob upload. BuildKit needs no override for that build path.
-Buildx digest inspection, Cosign, and other job-side readers use public DNS,
-as do installed clients. The canonical TLS hostname also keeps the Bearer
-token and canonical upload URLs on the daemon's direct route.
-
-Before another production build, dispatch **Test Forgejo registry transport**
-from Actions on a ref containing the test workflow. It uses the existing
-`REGISTRY_TOKEN`, the same DinD preflight, and the production Docker push
-helper. It publishes `universalblue/bazzite-firebadnofire-transport-test`
-under a unique `run-<id>-<attempt>` tag, anonymously retrieves the compressed
-layer over public DNS, and checks the manifest digest and layer size. The
-job cleans up its local files and image. A package administrator can remove
-the test version from the Forgejo package page after retaining the run result.
-For independent confirmation of the peer during the test, inspect active
-HTTPS sockets from another runner-host terminal:
-
-```bash
-cd /home/william/docker/forgejo-runner
-docker compose exec -T docker-in-docker netstat -tnp
-```
-
-During the blob upload, look for a `dockerd` connection to the resolved
-origin address on port 443. The origin's access log can also confirm the
-successful blob request for the isolated package.
+Before rebuilding Bazzite, dispatch **Test Forgejo registry transport** or
+run `bash scripts/test-registry-transport.sh` with Docker, Skopeo, Python 3,
+curl, and the existing package-write `REGISTRY_TOKEN` in the environment.
+The test uses the production uploader, creates a fresh random tag in the
+separate `universalblue/bazzite-firebadnofire-transport-test-standalone`
+package, compares direct and public manifest digests, and downloads the
+compressed layer anonymously through the public endpoint. The check requires
+the layer to exceed 100 MiB. Local artifacts are cleaned up automatically.
+A package administrator can remove the isolated test version after reviewing
+the result.
 
 Forgejo ignores the GitHub Actions `permissions` field on this deployment.
 Workflow capabilities come from Forgejo's built-in token rules, the existing
 event restrictions, and the scopes of the explicitly configured secrets.
-Release jobs continue to use their existing repository-scoped Forgejo token.
 
-Forgejo Docker operations report authentication, authorization, HTTP 413,
+Forgejo registry operations report authentication, authorization, HTTP 413,
 rate limiting, registry or proxy HTTP 5xx, DNS, TLS, connection, and storage
 failures separately. Pushes and digest lookups retry once after 10 seconds
 for rate limiting, HTTP 5xx, and connection interruptions or timeouts. A 413
@@ -760,7 +727,7 @@ confirming the limit and obtaining authorization.
 
 The build deliberately retains `docker buildx build --load`: the exact built
 image must be run locally for the image-contract inspection, and that same
-inspected image is subsequently tagged for Forgejo and GHCR. To keep the
+inspected image is subsequently published to Forgejo and mirrored to GHCR. To keep the
 persistent DinD daemon from retaining every workflow revision, the local tag is
 unique to the run and an `always()` cleanup removes only tags that still point
 to that run's image. It does not prune shared BuildKit or disk-image caches and

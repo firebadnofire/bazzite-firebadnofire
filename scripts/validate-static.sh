@@ -446,7 +446,7 @@ artifact = image_steps["Retain image inspection diagnostics"]
 if artifact.get("if") != "always() && steps.inspect.outcome != 'skipped'":
     raise ValueError("build.yml: diagnostics must upload after failed inspection")
 publication_steps = (
-    "Verify direct registry transport in DinD",
+    "Verify direct registry transport",
     "Log in to the Forgejo registry",
     "Push the commit traceability tag and resolve its canonical digest",
     "Install pinned Cosign",
@@ -494,7 +494,7 @@ if image_workflow.count("${{ secrets.GH_KEY }}") != 1:
 
 image_step_order = [step["name"] for step in image_document["jobs"]["image"]["steps"]]
 if not (
-    image_step_order.index("Verify direct registry transport in DinD")
+    image_step_order.index("Verify direct registry transport")
     < image_step_order.index("Build image")
     < image_step_order.index("Publish stream and immutable tags")
     < image_step_order.index("Mirror signed image to GHCR")
@@ -510,9 +510,9 @@ if 'for registry in "${IMAGE_REGISTRY}" "${GHCR_REGISTRY}"' not in logout_script
 
 publication_helper = Path("scripts/oci-publication.sh").read_text(encoding="utf-8")
 for required in (
-    "docker push",
+    "docker save",
     "docker buildx imagetools inspect",
-    "registry_operation true docker push",
+    "registry_operation true skopeo copy",
     "Docker daemon is not reachable from the job",
     "df -hT /",
     "df -ih /",

@@ -6,7 +6,6 @@ on:
 env:
   IMAGE_REGISTRY: pubcode.archuser.org
   REGISTRY_ORIGIN_HOST: mainsrv.archuser.org
-  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
 
 jobs:
   transport:
@@ -21,7 +20,7 @@ jobs:
             sudo_command=(sudo)
           fi
           "${sudo_command[@]}" apt-get update
-          "${sudo_command[@]}" apt-get install -y --no-install-recommends             ca-certificates curl docker.io git skopeo
+          "${sudo_command[@]}" apt-get install -y --no-install-recommends             ca-certificates curl docker.io git python3 skopeo
 
       - name: Check out the test revision
         shell: bash
@@ -36,55 +35,4 @@ jobs:
         env:
           REGISTRY_USERNAME: firebadnofire
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-        run: |
-          set -Eeuo pipefail
-          source scripts/oci-publication.sh
-          verify_registry_transport
-          public_headers="$(curl --silent --show-error --noproxy '*' --max-time 30 \
-            --dump-header - --output /dev/null "https://${IMAGE_REGISTRY}/v2/")"
-          if ! grep -iq '^cf-ray:' <<<"${public_headers}"; then
-            echo 'error: the test job must reach the canonical registry through public DNS for independent retrieval' >&2
-            exit 1
-          fi
-          : "${REGISTRY_TOKEN:?configure REGISTRY_TOKEN with write:package scope}"
-          run_id="${GITHUB_RUN_ID:?}"
-          run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
-          [[ "${run_id}" =~ ^[0-9]+$ && "${run_attempt}" =~ ^[0-9]+$ ]]
-          reference="${IMAGE_REGISTRY}/universalblue/bazzite-firebadnofire-transport-test:run-${run_id}-${run_attempt}"
-          scratch="$(mktemp -d)"
-          export DOCKER_CONFIG="${scratch}/docker"
-          mkdir -m 0700 "${DOCKER_CONFIG}"
-          cleanup() {
-            docker image rm "${reference}" >/dev/null 2>&1 || :
-            rm -rf -- "${scratch}"
-          }
-          trap cleanup EXIT
-
-          printf '%s' "${REGISTRY_TOKEN}" | registry_operation false docker login "${IMAGE_REGISTRY}" \
-            --username "${REGISTRY_USERNAME}" --password-stdin
-          unset REGISTRY_TOKEN
-
-          dd if=/dev/urandom of="${scratch}/payload" bs=1M count=112 status=none
-          tar -C "${scratch}" -cf - payload | docker import - "${reference}"
-
-          # Docker's daemon executes the same blob push used by production.
-          push_reference "${reference}" | tee "${scratch}/push.log"
-          pushed_digest="$(sed -nE 's/^.* digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "${scratch}/push.log")"
-          [[ "${pushed_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
-
-          # Fetch anonymously from the public job network and validate both
-          # the manifest and the compressed layer retrieved from the registry.
-          printf '{"auths":{}}\n' > "${scratch}/anonymous.json"
-          skopeo copy --preserve-digests --src-authfile "${scratch}/anonymous.json" \
-            "docker://${reference}" "dir:${scratch}/retrieved"
-          retrieved_digest="$(skopeo manifest-digest "${scratch}/retrieved/manifest.json")"
-          [[ "${retrieved_digest}" == "${pushed_digest}" ]]
-          python3 -c '
-          import json, pathlib, sys
-          directory = pathlib.Path(sys.argv[1])
-          layer, = json.loads((directory / "manifest.json").read_text())["layers"]
-          size = (directory / layer["digest"].split(":")[1]).stat().st_size
-          assert size == layer["size"] and size > 100 * 1024**2, size
-          print(f"Verified retrieved layer of {size} bytes")
-          ' "${scratch}/retrieved"
-          echo "Verified ${reference}@${retrieved_digest}"
+        run: bash scripts/test-registry-transport.sh
