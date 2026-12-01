@@ -125,6 +125,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-hyprland-verification.py
 PYTHONDONTWRITEBYTECODE=1 python3 network-installer/patch-anaconda-progress.py --self-test
 bash scripts/test-include-packages.sh
 bash scripts/test-oci-publication.sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-registry-origin.py
 bash scripts/test-retry-once.sh
 bash scripts/test-ci-gc.sh
 
@@ -373,10 +374,12 @@ for path in sorted(Path(".forgejo/workflows").glob("*.yml")):
     if not jobs:
         raise ValueError(f"{path}: workflow has no jobs")
     for job_name, job in jobs.items():
-        if job.get("runs-on") != "ubuntu-22.04":
-            raise ValueError(
-                f"{path}: job {job_name!r} must target the available ubuntu-22.04 runner"
-            )
+        expected_runner = (
+            "ubuntu-latest" if path.name in ("build.yml", "test-registry-transport.yml")
+            else "ubuntu-22.04"
+        )
+        if job.get("runs-on") != expected_runner:
+            raise ValueError(f"{path}: job {job_name!r} must target {expected_runner}")
         for index, step in enumerate(job.get("steps", []), start=1):
             script = step.get("run")
             if script is not None:
@@ -409,6 +412,7 @@ for required in (
     'report_publish_failure "publication storage preflight"',
     'local_image="localhost/${IMAGE_NAME}:ci-${GITHUB_RUN_ID}-${run_attempt}"',
     "source scripts/oci-publication.sh",
+    "sign_origin_image /tmp/cosign",
     "push_reference",
     "resolve_digest",
     "retry_once mirror_to_ghcr",
@@ -518,8 +522,8 @@ for required in (
     "df -ih /",
     "free -h",
     "/sys/fs/cgroup/memory.events",
-    "getent ahosts",
-    "Registry /v2/ unauthenticated HTTP status",
+    "local Docker image export",
+    "origin upload",
 ):
     if required not in publication_helper:
         raise ValueError(f"oci-publication.sh: missing fail-closed diagnostic: {required}")

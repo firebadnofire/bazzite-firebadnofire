@@ -29,7 +29,7 @@ env:
 jobs:
   image:
     name: x86_64 image
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
 
     steps:
       - name: Bootstrap the bare Ubuntu runner
@@ -440,11 +440,8 @@ jobs:
           : "${COSIGN_PASSWORD:?configure the COSIGN_PASSWORD repository secret}"
           [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
 
-          /tmp/cosign sign --yes \
-            --new-bundle-format=false \
-            --use-signing-config=false \
-            --key env://COSIGN_PRIVATE_KEY \
-            "${PUBLISHED_IMAGE}@${DIGEST}"
+          source scripts/oci-publication.sh
+          sign_origin_image /tmp/cosign env://COSIGN_PRIVATE_KEY "${PUBLISHED_IMAGE}@${DIGEST}"
           /tmp/cosign verify --key cosign.pub "${PUBLISHED_IMAGE}@${DIGEST}"
 
       - name: Publish stream and immutable tags

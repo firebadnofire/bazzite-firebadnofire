@@ -28,6 +28,13 @@ origin_copy() {
     registry_operation true skopeo copy --authfile "${DOCKER_CONFIG}/config.json" "$@"
 }
 
+sign_origin_image() {
+    local cosign="$1" key="$2" reference="$3"
+    registry_operation false "${cosign}" sign --yes \
+        --new-bundle-format=false --use-signing-config=false \
+        --key "${key}" "${reference}"
+}
+
 origin_digest() {
     registry_operation true skopeo inspect --raw --authfile "${DOCKER_CONFIG}/config.json" "docker://$1" |
         sha256sum | awk '{print "sha256:" $1}'
@@ -36,7 +43,6 @@ origin_digest() {
 report_publish_failure() {
     local operation="$1"
     local reference="$2"
-    local endpoint_status
 
     : "${IMAGE_REGISTRY:?IMAGE_REGISTRY is required for publication diagnostics}"
     echo "error: ${operation} failed for ${reference}" >&2
@@ -52,20 +58,15 @@ report_publish_failure() {
         echo "Job cgroup memory events:" >&2
         cat /sys/fs/cgroup/memory.events >&2
     fi
-    if ! getent ahosts "${IMAGE_REGISTRY}" >&2; then
-        echo "error: registry DNS lookup failed for ${IMAGE_REGISTRY}" >&2
-    fi
-    if endpoint_status="$(curl --silent --show-error --output /dev/null \
-        --write-out '%{http_code}' --connect-timeout 10 --max-time 30 \
-        "https://${IMAGE_REGISTRY}/v2/")"; then
-        echo "Registry /v2/ unauthenticated HTTP status: ${endpoint_status}" >&2
-    else
-        echo "error: registry /v2/ connectivity check failed" >&2
-    fi
 }
 
 classify_registry_failure() {
     local message="${1,,}"
+    if [[ "${message}" =~ (status([[:space:]]code|code)?|http)[[:space:]:]*5[0-9][0-9]([^0-9]|$) ||
+        "${message}" =~ 5[0-9][0-9][[:space:]](internal|bad[[:space:]]gateway|service[[:space:]]unavailable|gateway[[:space:]]timeout) ]]; then
+        echo 'registry or reverse proxy error (HTTP 5xx)'
+        return
+    fi
     case "${message}" in
         *"413 payload"*|*"413 request"*|*"status code: 413"*|*"status code 413"*|*"statuscode: 413"*|*"status: 413"*)
             echo 'upload size restriction (HTTP 413)' ;;
@@ -83,23 +84,19 @@ classify_registry_failure() {
             echo 'TLS failure' ;;
         *"dns lookup failed"*|*"no such host"*|*"could not resolve host"*|*"temporary failure in name resolution"*|*"server misbehaving"*)
             echo 'DNS failure' ;;
-        *"origin connection interrupted"*|*"deadline exceeded"*|*"timeout"*|*"timed out"*|*"connection reset"*|*"connection refused"*|*"broken pipe"*|*" eof")
+        *"relay i/o error"*|*"origin connection interrupted"*|*"deadline exceeded"*|*"timeout"*|*"timed out"*|*"connection reset"*|*"connection refused"*|*"broken pipe"*|*" eof")
             echo 'connection interruption or timeout' ;;
         *)
-            if [[ "${message}" =~ (^|[^[:alnum:]])5[0-9][0-9]([[:space:]]|$) ]]; then
-                echo 'registry or reverse proxy error (HTTP 5xx)'
-            else
-                echo 'unclassified registry failure'
-            fi ;;
+            echo 'unclassified registry failure' ;;
     esac
 }
 
 run_registry_command() {
-    if [[ "$1" == skopeo ]]; then
-        registry_origin "$@"
-    else
-        "$@"
-    fi
+    case "$1" in
+        skopeo) registry_origin "$@" ;;
+        */cosign|cosign) registry_origin --signing "$@" ;;
+        *) "$@" ;;
+    esac
 }
 
 registry_operation() {
@@ -110,16 +107,14 @@ registry_operation() {
 
     while true; do
         if run_registry_command "$@" 2>"${error_file}"; then
-            if [[ "$1" == skopeo ]]; then
-                grep -E '^Registry TLS connection to [a-zA-Z0-9.-]+ at [0-9.]+:443$' "${error_file}" >&2 || :
-            fi
+            python3 "$(dirname -- "${BASH_SOURCE[0]}")/registry-origin.py" --redact <"${error_file}" >&2
             rm -f -- "${error_file}"
             return 0
         else
             status="$?"
         fi
         category="$(classify_registry_failure "$(<"${error_file}")")"
-        # Registry errors can include credential-bearing URLs or response bodies.
+        python3 "$(dirname -- "${BASH_SOURCE[0]}")/registry-origin.py" --redact <"${error_file}" >&2
         echo "error: ${1} ${2} returned status ${status}: ${category}" >&2
         case "${retry}:${category}" in
             true:"rate limiting (HTTP 429)"|true:"registry or reverse proxy error (HTTP 5xx)"|true:"connection interruption or timeout")
@@ -138,15 +133,19 @@ push_reference() {
     local reference="$2"
     local archive status
     archive="$(mktemp -d)" || return
-    if docker save --output "${archive}/image.tar" "${local_image}" &&
-        origin_copy "docker-archive:${archive}/image.tar" "docker://${reference}"; then
-        rm -rf -- "${archive}"
-        return 0
+    if registry_operation false docker save --output "${archive}/image.tar" "${local_image}"; then
+        if origin_copy "docker-archive:${archive}/image.tar" "docker://${reference}"; then
+            rm -rf -- "${archive}"
+            return 0
+        else
+            status="$?"
+            report_publish_failure "origin upload" "${reference}"
+        fi
     else
         status="$?"
+        report_publish_failure "local Docker image export" "${local_image}"
     fi
     rm -rf -- "${archive}"
-    report_publish_failure "image export or origin upload" "${reference}"
     return "${status}"
 }
 

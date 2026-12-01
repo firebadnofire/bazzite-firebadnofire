@@ -13,6 +13,10 @@ cat >"${fake_bin}/docker" <<'SH'
 set -Eeuo pipefail
 case "${1:-}" in
     save)
+        if [[ "${FAKE_SAVE_STATUS:-0}" -ne 0 ]]; then
+            echo 'no space left on device' >&2
+            exit "${FAKE_SAVE_STATUS}"
+        fi
         touch "$3"
         ;;
     info)
@@ -36,16 +40,8 @@ echo attempt >> "${FAKE_ATTEMPTS}"
 printf '%s\n' "${FAKE_PUSH_ERROR:-}" >&2
 exit "${FAKE_PUSH_STATUS:-0}"
 SH
-cat >"${fake_bin}/curl" <<'SH'
-#!/usr/bin/bash
-printf '401'
-SH
-cat >"${fake_bin}/getent" <<'SH'
-#!/usr/bin/bash
-printf '127.0.0.1 STREAM registry.invalid\n'
-SH
 printf '#!/usr/bin/bash\nexit 0\n' >"${fake_bin}/sleep"
-chmod 0755 "${fake_bin}/skopeo" "${fake_bin}/sleep" "${fake_bin}/docker" "${fake_bin}/curl" "${fake_bin}/getent"
+chmod 0755 "${fake_bin}/skopeo" "${fake_bin}/sleep" "${fake_bin}/docker"
 
 export PATH="${fake_bin}:${PATH}"
 export IMAGE_REGISTRY=registry.invalid
@@ -67,7 +63,7 @@ push_reference localhost/source:test registry.invalid/example:test >"${log_file}
 for expected in \
     "skopeo copy returned status 42" \
     "Docker daemon reachable" \
-    "Registry /v2/ unauthenticated HTTP status: 401"; do
+    "origin upload failed"; do
     grep -Fq "${expected}" "${log_file}" || {
         echo "error: publication diagnostics omitted: ${expected}" >&2
         exit 1
@@ -93,11 +89,20 @@ for scenario in '413 Payload Too Large' '503 Service Unavailable'; do
         [[ "$(wc -l <"${FAKE_ATTEMPTS}")" -eq 2 ]]
         grep -Fq 'registry or reverse proxy error (HTTP 5xx)' "${log_file}"
     fi
+    grep -Fq "https://registry.invalid/upload?[redacted]" "${log_file}"
     if grep -Fq 'secret=private' "${log_file}"; then
         echo 'error: publication diagnostics exposed raw registry output' >&2
         exit 1
     fi
 done
+
+export FAKE_SAVE_STATUS=43
+: >"${FAKE_ATTEMPTS}"
+status=0
+push_reference localhost/source:test registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
+[[ "${status}" -eq 43 && ! -s "${FAKE_ATTEMPTS}" ]]
+grep -Fq 'docker save returned status 43: local storage exhaustion' "${log_file}"
+grep -Fq 'local Docker image export failed' "${log_file}"
 
 export FAKE_RESOLVE_STATUS=0
 digest="$(resolve_digest registry.invalid/example:test)"

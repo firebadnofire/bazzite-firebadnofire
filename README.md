@@ -40,7 +40,7 @@ installing it on a workstation.
 | Administration | SSH and inherited networking/storage tools plus mosh, nmap, Wireshark CLI, iperf3, strace, ripgrep, fd, sysstat, hardware inspection, and serial-console utilities |
 | Development | Podman/toolbox support from Bazzite plus GitHub CLI, Git LFS, GCC/C++, CMake, Meson, Ninja, pkg-config, and Python pip |
 | Virtualization | QEMU/KVM, libvirt, virt-manager, virt-install, virt-viewer, swtpm, SPICE, libguestfs, the Looking Glass B7 client, and exclusive `*-gpu` NVIDIA handoff |
-| CI | Forgejo Actions on the global `ubuntu-22.04` runner label |
+| CI | Forgejo Actions on `ubuntu-latest` for OCI publication and `ubuntu-22.04` for artifacts |
 | Publication | Canonical Forgejo image on `pubcode.archuser.org` with a required GHCR mirror at `ghcr.io/firebadnofire/bazzite-firebadnofire` |
 | Signing | Separate key-based Cosign signatures over each registry-qualified OCI digest; detached OpenPGP signatures for downloadable disk artifacts |
 
@@ -359,13 +359,11 @@ Treat changes to those reviewed pins as supply-chain updates:
 
 ### Runner prerequisites
 
-All Forgejo workflows select the existing global `ubuntu-22.04` label, currently
-served by the `opensuse-server` runner. The image workflow fails early unless
-the job is x86_64 and can reach a working Docker daemon and Docker Buildx.
-
-That label launches a minimal `ubuntu:22.04` job container, not a preloaded
-GitHub-hosted-runner image. Each workflow therefore installs the Jammy Docker
-CLI/Buildx and performs an exact-ref shell checkout of this public repository.
+The image and registry smoke workflows use the global `ubuntu-latest` label,
+mapped to `ubuntu:24.04` on the `opensuse-server` runner. Artifact and
+diagnostic workflows use `ubuntu-22.04`. These are minimal Ubuntu containers
+that install their required tools and check out the public repository at the
+requested revision. The image workflow requires x86_64, Docker, and Buildx.
 The disk workflow bootstrap and image-inspection diagnostic uploader also
 include checksum-pinned Node.js 24 LTS.
 This avoids assuming that `node`, `git`, or
@@ -486,7 +484,7 @@ The runner must provide:
 
 - an x86_64 Linux job environment;
 - Docker-in-Docker or equivalent Docker-daemon access exposed to the job;
-- permission for the root job container to install Jammy packages;
+- permission for the root job container to install Ubuntu packages;
 - outbound HTTPS and valid CA trust for all package and registry endpoints;
 - enough storage for the Bazzite base, build layers, and artifacts (at least
   60 GiB free is a practical starting point; disk builds can require more);
@@ -687,13 +685,19 @@ green and independent verification succeeds.
 
 DinD builds and loads the image locally. Skopeo in the job exports and
 publishes the inspected image via a temporary Docker archive. The publishing
-step needs space for that archive and Skopeo's working files. It authenticates
+step needs space for that archive and Skopeo's working files. The publishing
+and registry smoke jobs use the existing `ubuntu-latest:docker://ubuntu:24.04`
+runner label for Skopeo's `--preserve-digests` support. The Ubuntu 22.04 package
+lacks that option. The job authenticates
 with the existing `REGISTRY_TOKEN` over a job-local HTTPS CONNECT tunnel.
 The tunnel resolves `mainsrv.archuser.org` at runtime and connects there,
 while Skopeo verifies the certificate for `pubcode.archuser.org`. Both
 relative upload URLs and absolute URLs on that canonical host stay on the
-origin route. Cross-host HTTPS redirects are rejected by the tunnel. No
-Compose hosts mapping or BuildKit DNS change is required.
+origin route. Skopeo and Cosign registry writes use the same tunnel. It
+connects to a resolved origin IPv4 address, logs the actual socket peer, and
+rejects cross-host redirects. Cosign can reach Rekor and the Sigstore TUF
+service for transparency logging. No Compose hosts mapping or BuildKit DNS
+change is required.
 
 Buildx and Cosign resolve and verify the image through the public endpoint.
 Once signed, the immutable and stable tags are copied by digest. GHCR is
@@ -707,9 +711,13 @@ The test uses the production uploader, creates a fresh random tag in the
 separate `universalblue/bazzite-firebadnofire-transport-test-standalone`
 package, compares direct and public manifest digests, and downloads the
 compressed layer anonymously through the public endpoint. The check requires
-the layer to exceed 100 MiB. Local artifacts are cleaned up automatically.
-A package administrator can remove the isolated test version after reviewing
-the result.
+a retrieved layer at least as large as the random input. Use
+`REGISTRY_SMOKE_MIB=1` for a small upload or leave the default at 112 MiB.
+Set `REGISTRY_SMOKE_COSIGN=cosign` with Cosign v3 available to sign with a
+disposable key via the origin and verify the signature publicly. This creates
+a transparency-log entry. Local artifacts are cleaned up automatically. A
+package administrator can remove the isolated image and its optional signature
+version after reviewing the result.
 
 Forgejo ignores the GitHub Actions `permissions` field on this deployment.
 Workflow capabilities come from Forgejo's built-in token rules, the existing
@@ -719,11 +727,58 @@ Forgejo registry operations report authentication, authorization, HTTP 413,
 rate limiting, registry or proxy HTTP 5xx, DNS, TLS, connection, and storage
 failures separately. Pushes and digest lookups retry once after 10 seconds
 for rate limiting, HTTP 5xx, and connection interruptions or timeouts. A 413
-fails the run immediately at the workflow level. If 413 persists on the direct
-route, correlate the failing request with the origin's Nginx and Forgejo logs.
-Check the effective Nginx `client_max_body_size` for the registry route and
-any Forgejo package limits. Adjust the rejecting component only after
-confirming the limit and obtaining authorization.
+fails the run immediately at the workflow level. Client errors are preserved
+with credentials and auth query strings redacted. Docker export errors are
+reported separately from registry upload errors.
+
+#### Forgejo origin upload settings
+
+Run #191 reached the origin and committed blobs, but Nginx logged temporary
+request-body buffering, upstream connection resets, and failed upload
+requests. The origin vhost had a 20 GiB body limit and request buffering
+disabled, but Nginx 1.25 still proxied to Forgejo over HTTP/1.0. Nginx buffers
+chunked uploads in that configuration. Enable upstream HTTP/1.1 just for the
+OCI registry route to let Nginx stream request bodies to Forgejo.
+
+On `mainsrv.archuser.org`, back up the active vhost file outside the included
+configuration directory, then add this location inside the existing
+`pubcode.archuser.org` HTTPS server block in
+`/home/william/docker/nginx/conf.d/pubcode.conf`:
+
+```nginx
+location ^~ /v2/ {
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $forgejo_backend forgejo:3000;
+    proxy_pass http://$forgejo_backend;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 20G;
+    proxy_request_buffering off;
+}
+```
+
+```bash
+cp -a /home/william/docker/nginx/conf.d/pubcode.conf \
+  "/home/william/docker/pubcode.conf.$(date -u +%Y%m%dT%H%M%SZ).bak"
+# Edit /home/william/docker/nginx/conf.d/pubcode.conf as described above.
+docker exec nginx_server nginx -t &&
+  docker exec nginx_server nginx -s reload
+df -h /home/william/docker/docker-data/nginx/forgejo \
+  /home/william/docker/docker-data/nginx/nginx/logs
+docker exec nginx_server df -h /var/cache/nginx
+```
+
+Run the small and large isolated tests after reloading. If either still
+fails, correlate the redacted client error and UTC timestamp with the Nginx
+access/error logs, Forgejo logs, and the origin's kernel journal. Check the
+Forgejo package volume and Nginx temporary filesystem separately. The origin
+logged incomplete access-log writes during run #191. Verify free space and
+log rotation before retrying a full image. Keep the existing limits unless
+the isolated upload demonstrates a specific limit that needs to change.
 
 The build deliberately retains `docker buildx build --load`: the exact built
 image must be run locally for the image-contract inspection, and that same
