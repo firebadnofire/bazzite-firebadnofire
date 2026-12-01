@@ -685,12 +685,34 @@ signature again. Publishing, digest resolution, signing, verification, and tag
 consistency all fail closed. Do not trust a build until its complete workflow is
 green and independent verification succeeds.
 
-Each Forgejo push and registry digest lookup is attempted at most twice through
-the repository's common retry helper. A failed attempt reports the Docker exit
-status and snapshots daemon reachability, disk blocks and inodes, host/cgroup
-memory pressure, registry DNS, and the unauthenticated `/v2/` response before
-retrying. A second failure still fails the run. Image workflow runs for the
-same ref queue rather than cancelling an in-flight canonical publication.
+Docker publishes to the canonical image name over a direct origin connection.
+On the dedicated runner host, resolve `mainsrv.archuser.org` with
+`getent ahostsv4 mainsrv.archuser.org`, then add this mapping to the
+`docker-in-docker` service in the external Compose file:
+
+```yaml
+    extra_hosts:
+      - "pubcode.archuser.org=<current IPv4 address of mainsrv.archuser.org>"
+```
+
+Recreate DinD using the runner deployment procedure above. Refresh the mapping
+when the origin IP changes. Leave DinD's HTTPS proxy unset and use normal
+public DNS in the job container so Buildx and Cosign can verify what clients
+see over the public endpoint. Docker performs blob uploads in DinD after the
+local Buildx build. The workflow checks DinD's own hosts file before building,
+then probes the selected origin with TLS verification and checks the canonical
+Forgejo Bearer challenge. Keeping the canonical hostname as the TLS name also
+keeps token and upload URLs on the origin when Forgejo returns that hostname.
+
+Forgejo Docker operations report authentication, authorization, HTTP 413,
+rate limiting, registry or proxy HTTP 5xx, DNS, TLS, connection, and storage
+failures separately. Pushes and digest lookups retry once after 10 seconds
+for rate limiting, HTTP 5xx, and connection interruptions or timeouts. A 413
+fails the run immediately at the workflow level. If 413 persists on the direct
+route, correlate the failing request with the origin's Nginx and Forgejo logs.
+Check the effective Nginx `client_max_body_size` for the registry route and
+any Forgejo package limits. Adjust the rejecting component only after
+confirming the limit and obtaining authorization.
 
 The build deliberately retains `docker buildx build --load`: the exact built
 image must be run locally for the image-contract inspection, and that same

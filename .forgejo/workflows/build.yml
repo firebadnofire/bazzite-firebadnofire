@@ -16,6 +16,7 @@ concurrency:
 
 env:
   IMAGE_REGISTRY: pubcode.archuser.org
+  REGISTRY_ORIGIN_HOST: mainsrv.archuser.org
   IMAGE_PATH: universalblue/bazzite-firebadnofire
   GHCR_REGISTRY: ghcr.io
   GHCR_IMAGE_PATH: firebadnofire/bazzite-firebadnofire
@@ -135,6 +136,13 @@ jobs:
       - name: Validate repository
         shell: bash
         run: bash scripts/validate-static.sh
+
+      - name: Verify direct registry transport in DinD
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          source scripts/oci-publication.sh
+          verify_registry_transport
 
       - name: Acquire shared CI cleanup lease
         shell: bash
@@ -353,12 +361,9 @@ jobs:
           set -Eeuo pipefail
           : "${REGISTRY_USERNAME:?REGISTRY_USERNAME is not configured}"
           : "${REGISTRY_TOKEN:?configure the REGISTRY_TOKEN repository secret with write:package scope}"
-          if ! printf '%s' "${REGISTRY_TOKEN}" | docker login "${IMAGE_REGISTRY}" \
-            --username "${REGISTRY_USERNAME}" --password-stdin; then
-            echo "error: Forgejo registry login failed" >&2
-            echo "error: REGISTRY_TOKEN must be a PAT with write:package scope whose owner may publish packages for universalblue" >&2
-            exit 1
-          fi
+          source scripts/oci-publication.sh
+          printf '%s' "${REGISTRY_TOKEN}" | registry_operation false docker login "${IMAGE_REGISTRY}" \
+            --username "${REGISTRY_USERNAME}" --password-stdin
 
       - name: Push the commit traceability tag and resolve its canonical digest
         id: publish
@@ -368,7 +373,6 @@ jobs:
           set -Eeuo pipefail
           source bazzite-firebadnofire.env
           source scripts/oci-publication.sh
-          source scripts/retry-once.sh
           short_sha="${GITHUB_SHA:0:12}"
           image_ref="${IMAGE_REGISTRY}/${IMAGE_PATH}"
           traceability_tag="sha-${short_sha}"
@@ -388,13 +392,12 @@ jobs:
           fi
 
           docker tag "${LOCAL_IMAGE}" "${image_ref}:${traceability_tag}"
-          if ! retry_once push_reference "${image_ref}:${traceability_tag}"; then
+          if ! push_reference "${image_ref}:${traceability_tag}"; then
             echo "error: registry push failed for ${image_ref}:${traceability_tag}" >&2
-            echo "error: verify REGISTRY_TOKEN has write:package scope and its owner may publish packages for universalblue" >&2
             exit 1
           fi
 
-          if ! digest="$(retry_once resolve_digest "${image_ref}:${traceability_tag}")"; then
+          if ! digest="$(resolve_digest "${image_ref}:${traceability_tag}")"; then
             echo "error: registry could not resolve the published traceability tag" >&2
             exit 1
           fi
@@ -456,7 +459,6 @@ jobs:
           set -Eeuo pipefail
           source bazzite-firebadnofire.env
           source scripts/oci-publication.sh
-          source scripts/retry-once.sh
           short_sha="${GITHUB_SHA:0:12}"
           build_date="$(date --utc +%Y%m%d)"
           digest_hex="${DIGEST#sha256:}"
@@ -470,14 +472,14 @@ jobs:
           echo "immutable_tag=${immutable_tag}" >> "${GITHUB_OUTPUT}"
           for tag in "${tags[@]}"; do
             docker tag "${LOCAL_IMAGE}" "${PUBLISHED_IMAGE}:${tag}"
-            if ! retry_once push_reference "${PUBLISHED_IMAGE}:${tag}"; then
+            if ! push_reference "${PUBLISHED_IMAGE}:${tag}"; then
               echo "error: registry push failed for ${PUBLISHED_IMAGE}:${tag}" >&2
               exit 1
             fi
           done
 
           for tag in "${TRACEABILITY_TAG}" "${tags[@]}"; do
-            if ! tag_digest="$(retry_once resolve_digest "${PUBLISHED_IMAGE}:${tag}")"; then
+            if ! tag_digest="$(resolve_digest "${PUBLISHED_IMAGE}:${tag}")"; then
               echo "error: registry could not resolve ${PUBLISHED_IMAGE}:${tag}" >&2
               exit 1
             fi

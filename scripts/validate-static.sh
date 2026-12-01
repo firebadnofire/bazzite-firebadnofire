@@ -409,8 +409,8 @@ for required in (
     'report_publish_failure "publication storage preflight"',
     'local_image="localhost/${IMAGE_NAME}:ci-${GITHUB_RUN_ID}-${run_attempt}"',
     "source scripts/oci-publication.sh",
-    "retry_once push_reference",
-    "retry_once resolve_digest",
+    "push_reference",
+    "resolve_digest",
     "retry_once mirror_to_ghcr",
     "Job cgroup memory events",
     'for tag in "${TRACEABILITY_TAG}" "${IMMUTABLE_TAG}" stable',
@@ -446,6 +446,7 @@ artifact = image_steps["Retain image inspection diagnostics"]
 if artifact.get("if") != "always() && steps.inspect.outcome != 'skipped'":
     raise ValueError("build.yml: diagnostics must upload after failed inspection")
 publication_steps = (
+    "Verify direct registry transport in DinD",
     "Log in to the Forgejo registry",
     "Push the commit traceability tag and resolve its canonical digest",
     "Install pinned Cosign",
@@ -493,7 +494,9 @@ if image_workflow.count("${{ secrets.GH_KEY }}") != 1:
 
 image_step_order = [step["name"] for step in image_document["jobs"]["image"]["steps"]]
 if not (
-    image_step_order.index("Publish stream and immutable tags")
+    image_step_order.index("Verify direct registry transport in DinD")
+    < image_step_order.index("Build image")
+    < image_step_order.index("Publish stream and immutable tags")
     < image_step_order.index("Mirror signed image to GHCR")
     < image_step_order.index("Clean up this run's loaded image")
     < image_step_order.index("Log out of registries")
@@ -509,7 +512,7 @@ publication_helper = Path("scripts/oci-publication.sh").read_text(encoding="utf-
 for required in (
     "docker push",
     "docker buildx imagetools inspect",
-    "docker push returned status",
+    "registry_operation true docker push",
     "Docker daemon is not reachable from the job",
     "df -hT /",
     "df -ih /",

@@ -13,6 +13,8 @@ cat >"${fake_bin}/docker" <<'SH'
 set -Eeuo pipefail
 case "${1:-}" in
     push)
+        echo attempt >> "${FAKE_ATTEMPTS}"
+        printf '%s\n' "${FAKE_PUSH_ERROR:-}" >&2
         exit "${FAKE_PUSH_STATUS:-0}"
         ;;
     info)
@@ -38,13 +40,15 @@ cat >"${fake_bin}/getent" <<'SH'
 #!/usr/bin/bash
 printf '127.0.0.1 STREAM registry.invalid\n'
 SH
-chmod 0755 "${fake_bin}/docker" "${fake_bin}/curl" "${fake_bin}/getent"
+printf '#!/usr/bin/bash\nexit 0\n' >"${fake_bin}/sleep"
+chmod 0755 "${fake_bin}/sleep" "${fake_bin}/docker" "${fake_bin}/curl" "${fake_bin}/getent"
 
 export PATH="${fake_bin}:${PATH}"
 export IMAGE_REGISTRY=registry.invalid
 source "${root}/scripts/oci-publication.sh"
 
-log_file="$(mktemp)"
+log_file="${fake_bin}/log"
+export FAKE_ATTEMPTS="${fake_bin}/attempts"
 readonly log_file
 
 export FAKE_PUSH_STATUS=42
@@ -69,6 +73,25 @@ if [[ -r /sys/fs/cgroup/memory.events ]]; then
         exit 1
     }
 fi
+
+for scenario in '413 Payload Too Large' '503 Service Unavailable'; do
+    : >"${FAKE_ATTEMPTS}"
+    export FAKE_PUSH_ERROR="unexpected status from PUT request to https://registry.invalid/upload?secret=private: ${scenario}"
+    status=0
+    push_reference registry.invalid/example:test >"${log_file}" 2>&1 || status="$?"
+    [[ "${status}" -eq 42 ]]
+    if [[ "${scenario}" == 413* ]]; then
+        [[ "$(wc -l <"${FAKE_ATTEMPTS}")" -eq 1 ]]
+        grep -Fq 'upload size restriction (HTTP 413)' "${log_file}"
+    else
+        [[ "$(wc -l <"${FAKE_ATTEMPTS}")" -eq 2 ]]
+        grep -Fq 'registry or reverse proxy error (HTTP 5xx)' "${log_file}"
+    fi
+    if grep -Fq 'secret=private' "${log_file}"; then
+        echo 'error: publication diagnostics exposed raw registry output' >&2
+        exit 1
+    fi
+done
 
 export FAKE_RESOLVE_STATUS=0
 digest="$(resolve_digest registry.invalid/example:test)"

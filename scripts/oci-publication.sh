@@ -2,6 +2,45 @@
 
 set -Eeuo pipefail
 
+verify_registry_transport() {
+    local origin_addresses daemon_address headers proxy
+
+    origin_addresses="$(getent ahostsv4 "${REGISTRY_ORIGIN_HOST}" | awk '{print $1}' | sort -u)" || {
+        echo "error: DNS lookup failed for origin ${REGISTRY_ORIGIN_HOST}" >&2
+        return 1
+    }
+
+    # The bind source is resolved by the remote daemon, so this reads DinD's
+    # own hosts file, even when the Actions job has a different mount namespace.
+    daemon_address="$(docker run --rm --network none \
+        --mount type=bind,source=/etc/hosts,target=/daemon-hosts,readonly \
+        "${CI_GC_LOCK_IMAGE}" awk -v host="${IMAGE_REGISTRY}" '
+            { sub(/#.*/, ""); for (i=2; i<=NF; i++) if ($i == host) print $1 }
+        ' /daemon-hosts)" || return
+    if [[ ! "${daemon_address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+        ! grep -Fxq -- "${daemon_address}" <<<"${origin_addresses}"; then
+        echo "error: configure DinD extra_hosts for ${IMAGE_REGISTRY} with one current IPv4 address of ${REGISTRY_ORIGIN_HOST}" >&2
+        return 1
+    fi
+
+    proxy="$(docker info --format '{{.HTTPSProxy}}')" || return
+    if [[ -n "${proxy}" ]]; then
+        echo "error: remove the HTTPS proxy from the dedicated DinD daemon for direct registry publication" >&2
+        return 1
+    fi
+
+    headers="$(curl --silent --show-error --noproxy '*' --connect-timeout 10 --max-time 30 \
+        --resolve "${IMAGE_REGISTRY}:443:${daemon_address}" --dump-header - \
+        --output /dev/null --write-out '%{http_code}' "https://${IMAGE_REGISTRY}/v2/")" || return
+    if [[ "${headers##*$'\n'}" != 401 ]] ||
+        grep -Eiq '^(cf-ray|location):' <<<"${headers}" ||
+        ! grep -Fiq "www-authenticate: Bearer realm=\"https://${IMAGE_REGISTRY}/v2/token\",service=\"container_registry\"" <<<"${headers}"; then
+        echo "error: direct origin did not return the expected canonical Forgejo registry challenge" >&2
+        return 1
+    fi
+    echo "Registry origin passed TLS and Bearer challenge checks for ${IMAGE_REGISTRY} at ${daemon_address}"
+}
+
 report_publish_failure() {
     local operation="$1"
     local reference="$2"
@@ -33,32 +72,86 @@ report_publish_failure() {
     fi
 }
 
+classify_registry_failure() {
+    local message="${1,,}"
+    case "${message}" in
+        *"413 payload"*|*"413 request"*|*"status code: 413"*|*"status: 413"*)
+            echo 'upload size restriction (HTTP 413)' ;;
+        *"401 unauthorized"*|*"status code: 401"*|*"status: 401"*|*"unauthorized:"*|*"authentication required"*)
+            echo 'authentication failure (check the registry credentials)' ;;
+        *"403 forbidden"*|*"status code: 403"*|*"status: 403"*|*"denied:"*|*"insufficient_scope"*)
+            echo 'authorization failure (check package scope and namespace permissions)' ;;
+        *"429 too many requests"*|*"status code: 429"*|*"status: 429"*|*"toomanyrequests:"*)
+            echo 'rate limiting (HTTP 429)' ;;
+        *"no space left on device"*|*"disk quota exceeded"*)
+            echo 'local storage exhaustion' ;;
+        *"x509:"*|*"certificate"*|*"tls:"*)
+            echo 'TLS failure' ;;
+        *"no such host"*|*"could not resolve host"*|*"temporary failure in name resolution"*|*"server misbehaving"*)
+            echo 'DNS failure' ;;
+        *"deadline exceeded"*|*"timeout"*|*"timed out"*|*"connection reset"*|*"connection refused"*|*"broken pipe"*|*" eof")
+            echo 'connection interruption or timeout' ;;
+        *)
+            if [[ "${message}" =~ (^|[^[:alnum:]])5[0-9][0-9]([[:space:]]|$) ]]; then
+                echo 'registry or reverse proxy error (HTTP 5xx)'
+            else
+                echo 'unclassified registry failure'
+            fi ;;
+    esac
+}
+
+registry_operation() {
+    local retry="$1"
+    shift
+    local error_file status category
+    error_file="$(mktemp)" || return
+
+    while true; do
+        if "$@" 2>"${error_file}"; then
+            rm -f -- "${error_file}"
+            return 0
+        else
+            status="$?"
+        fi
+        category="$(classify_registry_failure "$(<"${error_file}")")"
+        # Registry errors can include credential-bearing URLs or response bodies.
+        echo "error: ${1} ${2} returned status ${status}: ${category}" >&2
+        case "${retry}:${category}" in
+            true:"rate limiting (HTTP 429)"|true:"registry or reverse proxy error (HTTP 5xx)"|true:"connection interruption or timeout")
+                echo 'warning: retrying transient registry failure once in 10 seconds' >&2
+                sleep 10
+                retry=false ;;
+            *)
+                rm -f -- "${error_file}"
+                return "${status}" ;;
+        esac
+    done
+}
+
 push_reference() {
     local reference="$1"
     local status
 
     echo "Pushing ${reference} at $(date --utc +%Y-%m-%dT%H:%M:%SZ)"
-    if docker push "${reference}"; then
+    if registry_operation true docker push "${reference}"; then
         return 0
     else
         status="$?"
     fi
-    echo "error: docker push returned status ${status}" >&2
     report_publish_failure "docker push" "${reference}"
     return "${status}"
 }
 
 resolve_digest() {
     local reference="$1"
-    local manifest_json
-    local status
+    local manifest_json status
 
-    if manifest_json="$(docker buildx imagetools inspect \
+    if manifest_json="$(registry_operation true docker buildx imagetools inspect \
         "${reference}" --format '{{json .Manifest}}')"; then
         python3 -c \
             'import json, sys; print(json.load(sys.stdin)["digest"])' \
             <<<"${manifest_json}"
-        return 0
+        return
     else
         status="$?"
     fi
