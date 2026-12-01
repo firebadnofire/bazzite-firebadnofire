@@ -686,23 +686,67 @@ consistency all fail closed. Do not trust a build until its complete workflow is
 green and independent verification succeeds.
 
 Docker publishes to the canonical image name over a direct origin connection.
-On the dedicated runner host, resolve `mainsrv.archuser.org` with
-`getent ahostsv4 mainsrv.archuser.org`, then add this mapping to the
-`docker-in-docker` service in the external Compose file:
+On the dedicated runner host, edit
+`/home/william/docker/forgejo-runner/docker-compose.yml`. Add this entry
+under the existing `services.docker-in-docker` service, merging it into
+`extra_hosts` if that key already exists.
 
 ```yaml
     extra_hosts:
-      - "pubcode.archuser.org=<current IPv4 address of mainsrv.archuser.org>"
+      - "pubcode.archuser.org=${FORGEJO_REGISTRY_ORIGIN_IPV4:?resolve mainsrv.archuser.org first}"
 ```
 
-Recreate DinD using the runner deployment procedure above. Refresh the mapping
-when the origin IP changes. Leave DinD's HTTPS proxy unset and use normal
-public DNS in the job container so Buildx and Cosign can verify what clients
-see over the public endpoint. Docker performs blob uploads in DinD after the
-local Buildx build. The workflow checks DinD's own hosts file before building,
-then probes the selected origin with TLS verification and checks the canonical
-Forgejo Bearer challenge. Keeping the canonical hostname as the TLS name also
-keeps token and upload URLs on the origin when Forgejo returns that hostname.
+From the runner host, resolve and export the address before applying Compose.
+Save the same setting in the deployment's local Compose `.env` if Compose is
+also invoked by unattended maintenance. Refresh it and recreate DinD when
+origin DNS changes. Apply during an idle runner window.
+
+```bash
+cd /home/william/docker/forgejo-runner
+origin_ips="$(getent ahostsv4 mainsrv.archuser.org | awk '{print $1}' | sort -u)"
+[[ "${origin_ips}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+  export FORGEJO_REGISTRY_ORIGIN_IPV4="${origin_ips}" &&
+  docker compose config --quiet &&
+  docker compose up -d --no-deps --force-recreate docker-in-docker &&
+  docker compose exec -T docker-in-docker grep -w pubcode.archuser.org /etc/hosts
+```
+
+Keep DinD's HTTPS proxy unset. The job prints the advertised origin IPv4
+addresses, the daemon's observed hosts mapping, and the job's public DNS
+addresses. The job and DinD have separate hosts files even though they share
+a network namespace. The Docker API can set hosts entries for containers it
+creates, while the registry uploader lives in the already-running daemon.
+Provision the daemon's mapping through Compose so a CI job does not mutate
+shared runner state. Buildx loads the build into Docker and Docker performs
+the subsequent blob upload. BuildKit needs no override for that build path.
+Buildx digest inspection, Cosign, and other job-side readers use public DNS,
+as do installed clients. The canonical TLS hostname also keeps the Bearer
+token and canonical upload URLs on the daemon's direct route.
+
+Before another production build, dispatch **Test Forgejo registry transport**
+from Actions on a ref containing the test workflow. It uses the existing
+`REGISTRY_TOKEN`, the same DinD preflight, and the production Docker push
+helper. It publishes `universalblue/bazzite-firebadnofire-transport-test`
+under a unique `run-<id>-<attempt>` tag, anonymously retrieves the compressed
+layer over public DNS, and checks the manifest digest and layer size. The
+job cleans up its local files and image. A package administrator can remove
+the test version from the Forgejo package page after retaining the run result.
+For independent confirmation of the peer during the test, inspect active
+HTTPS sockets from another runner-host terminal:
+
+```bash
+cd /home/william/docker/forgejo-runner
+docker compose exec -T docker-in-docker netstat -tnp
+```
+
+During the blob upload, look for a `dockerd` connection to the resolved
+origin address on port 443. The origin's access log can also confirm the
+successful blob request for the isolated package.
+
+Forgejo ignores the GitHub Actions `permissions` field on this deployment.
+Workflow capabilities come from Forgejo's built-in token rules, the existing
+event restrictions, and the scopes of the explicitly configured secrets.
+Release jobs continue to use their existing repository-scoped Forgejo token.
 
 Forgejo Docker operations report authentication, authorization, HTTP 413,
 rate limiting, registry or proxy HTTP 5xx, DNS, TLS, connection, and storage

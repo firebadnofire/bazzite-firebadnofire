@@ -19,8 +19,6 @@ jobs:
   prepare:
     name: Verify current registry streams
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       release_date: ${{ steps.image.outputs.release_date }}
@@ -119,8 +117,6 @@ jobs:
     name: Minimal network installer ISO (x86_64)
     needs: prepare
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -322,8 +318,6 @@ jobs:
     needs: [prepare, netiso]
     if: ${{ always() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}

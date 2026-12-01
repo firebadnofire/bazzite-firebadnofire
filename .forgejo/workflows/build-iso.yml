@@ -20,8 +20,6 @@ jobs:
   prepare:
     name: Resolve stable image digest and warm cache
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       image_repository: ${{ steps.image.outputs.repository }}
@@ -214,8 +212,6 @@ jobs:
     name: Installer ISO (x86_64)
     needs: prepare
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
 
     steps:
       - name: Bootstrap the bare Ubuntu runner
@@ -594,8 +590,6 @@ jobs:
     needs: [prepare, iso]
     if: ${{ always() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}

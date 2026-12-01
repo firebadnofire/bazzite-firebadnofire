@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 verify_registry_transport() {
-    local origin_addresses daemon_address headers proxy
+    local origin_addresses daemon_address job_addresses headers proxy
 
     origin_addresses="$(getent ahostsv4 "${REGISTRY_ORIGIN_HOST}" | awk '{print $1}' | sort -u)" || {
         echo "error: DNS lookup failed for origin ${REGISTRY_ORIGIN_HOST}" >&2
@@ -17,6 +17,12 @@ verify_registry_transport() {
         "${CI_GC_LOCK_IMAGE}" awk -v host="${IMAGE_REGISTRY}" '
             { sub(/#.*/, ""); for (i=2; i<=NF; i++) if ($i == host) print $1 }
         ' /daemon-hosts)" || return
+    job_addresses="$(getent ahostsv4 "${IMAGE_REGISTRY}" | awk '{print $1}' | sort -u)" || job_addresses=
+    echo "Expected origin IPv4 (${REGISTRY_ORIGIN_HOST}): ${origin_addresses//$'\n'/, }"
+    local observed="${daemon_address//$'\n'/, }"
+    echo "Observed DinD hosts mapping (${IMAGE_REGISTRY}): ${observed:-missing}"
+    job_addresses="${job_addresses//$'\n'/, }"
+    echo "Observed job DNS (${IMAGE_REGISTRY}): ${job_addresses:-unresolved}"
     if [[ ! "${daemon_address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
         ! grep -Fxq -- "${daemon_address}" <<<"${origin_addresses}"; then
         echo "error: configure DinD extra_hosts for ${IMAGE_REGISTRY} with one current IPv4 address of ${REGISTRY_ORIGIN_HOST}" >&2

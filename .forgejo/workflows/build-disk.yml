@@ -19,8 +19,6 @@ jobs:
   prepare:
     name: Resolve stable image digest
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       daemon_id: ${{ steps.image.outputs.daemon_id }}
@@ -169,8 +167,6 @@ jobs:
     name: ${{ matrix.artifact }} (x86_64)
     needs: prepare
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -580,8 +576,6 @@ jobs:
     # Still run cleanup after a failed matrix build; publication is gated below.
     if: ${{ always() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}

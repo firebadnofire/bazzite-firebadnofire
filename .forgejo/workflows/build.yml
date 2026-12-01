@@ -30,8 +30,6 @@ jobs:
   image:
     name: x86_64 image
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
 
     steps:
       - name: Bootstrap the bare Ubuntu runner
