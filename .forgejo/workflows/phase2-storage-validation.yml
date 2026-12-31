@@ -14,9 +14,13 @@ jobs:
         shell: bash
         run: node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)'
       - name: Check out validation files
-        uses: https://pubcode.archuser.org/actions/checkout@v4
-        with:
-          persist-credentials: false
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init
+          git fetch --no-tags --depth=1 "https://pubcode.archuser.org/${GITHUB_REPOSITORY}.git" "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
       - name: Run bounded build and cleanup tests
         shell: bash
         run: bash phase2-probe/verify.sh
