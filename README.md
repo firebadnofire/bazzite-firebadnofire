@@ -490,9 +490,11 @@ The runner must provide:
   60 GiB free is a practical starting point; disk builds can require more);
 - `apt-get` plus root or `sudo` for small validation dependencies.
 
-The image workflow enforces that 60 GiB free-space floor on the filesystem
-backing the job and DinD before it starts the build, then requires at least 40
-GiB to remain immediately before publication. These are intentionally
+The image workflow enforces the 60 GiB floor on both the DinD data root and the
+filesystem backing Docker image snapshots. A short-lived helper on the Docker
+daemon measures both paths even when the job connects to DinD over TCP. The
+publication step requires at least 40 GiB on both Docker filesystems and on the
+job filesystem that holds the temporary image export (TMPDIR or /tmp). These are intentionally
 fail-closed guards: on the deployed runner the Forgejo registry, Actions logs,
 and DinD ultimately share the host filesystem, so exhausting it during a
 large, many-layer push can prevent Forgejo from recording the push error
@@ -784,9 +786,8 @@ The build deliberately retains `docker buildx build --load`: the exact built
 image must be run locally for the image-contract inspection, and that same
 inspected image is subsequently published to Forgejo and mirrored to GHCR. To keep the
 persistent DinD daemon from retaining every workflow revision, the local tag is
-unique to the run and an `always()` cleanup removes only tags that still point
-to that run's image. It does not prune shared BuildKit or disk-image caches and
-does not remove remote registry tags.
+unique to the run. An `always()` step removes that tag after checking its cleanup
+label. Published registry tags and shared caches are retained.
 
 ### Runner storage bounds and automatic cleanup
 
@@ -810,8 +811,9 @@ The image workflow and janitor synchronize through the protected Docker volume
 before base resolution through final cleanup. The janitor holds the exclusive
 lease and rechecks the daemon after acquisition, closing cleanup/startup races.
 It skips an active daemon, removes only labeled project resources older than 72
-hours, prunes only project-labeled dangling images older than seven days, and
-asks BuildKit to prune unused cache toward the 30 GB retention target. The BIB
+hours, including run-local image tags with the project's cleanup labels.
+The janitor also removes project-labeled dangling images older than seven days.
+BuildKit's native garbage collection applies the 30 GB retention target. The BIB
 image and lock volumes are explicitly protected. Disk workflows remove
 superseded source images under their existing exclusive cache lock, retaining
 the current source image and shared layers rather than every historical image.

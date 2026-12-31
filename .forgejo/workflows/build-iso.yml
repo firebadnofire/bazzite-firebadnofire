@@ -137,6 +137,8 @@ jobs:
             fi
           }
           trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
           docker volume create \
             --label bib-cache.role=image-store \
@@ -156,6 +158,9 @@ jobs:
             "${BIB_CACHE_LOCK_VOLUME}")" == 1 ]]
 
           docker create --name "${cache_container}" \
+            --label io.firebadnofire.ci.project=bazzite-firebadnofire \
+            --label io.firebadnofire.ci.role=ephemeral \
+            --label "io.firebadnofire.ci.created=$(date +%s)" \
             --privileged \
             --network host \
             --security-opt label=type:unconfined_t \

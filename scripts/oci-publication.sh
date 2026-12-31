@@ -128,14 +128,16 @@ registry_operation() {
     done
 }
 
-push_reference() {
+push_reference() (
     local local_image="$1"
     local reference="$2"
     local archive status
     archive="$(mktemp -d)" || return
+    trap 'rm -rf -- "${archive}" || echo "warning: could not remove the OCI export archive" >&2' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if registry_operation false docker save --output "${archive}/image.tar" "${local_image}"; then
         if origin_copy "docker-archive:${archive}/image.tar" "docker://${reference}"; then
-            rm -rf -- "${archive}"
             return 0
         else
             status="$?"
@@ -145,9 +147,8 @@ push_reference() {
         status="$?"
         report_publish_failure "local Docker image export" "${local_image}"
     fi
-    rm -rf -- "${archive}"
     return "${status}"
-}
+)
 
 resolve_digest() {
     local reference="$1"

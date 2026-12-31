@@ -143,13 +143,27 @@ while IFS= read -r name; do
 done < <(inner volume ls --filter "label=io.firebadnofire.ci.project=${project}" \
     --filter label=io.firebadnofire.ci.role=ephemeral --format '{{.Name}}')
 
+# An interrupted --load may leave a tagged image. Only the run-local tag
+# namespace is eligible here, even when another tag points at the same ID.
+while IFS= read -r reference; do
+    [[ "${reference}" =~ ^localhost/bazzite-firebadnofire:ci-[0-9]+-[0-9]+$ ]] || continue
+    created="$(inner image inspect --format \
+        '{{index .Config.Labels "io.firebadnofire.ci.created"}}' "${reference}")"
+    [[ "${created}" =~ ^[0-9]+$ ]] || continue
+    (( now - created >= ephemeral_seconds )) || continue
+    if [[ "${mode}" == --apply ]]; then
+        inner image rm "${reference}" || echo "warning: could not remove ${reference}" >&2
+    else
+        echo "Would remove stale CI image tag: ${reference}"
+    fi
+done < <(inner image ls --filter "label=io.firebadnofire.ci.project=${project}" \
+    --filter label=io.firebadnofire.ci.role=ephemeral --format '{{.Repository}}:{{.Tag}}')
+
 if [[ "${mode}" == --apply ]]; then
     inner image prune --force --filter until=168h \
         --filter label=org.opencontainers.image.source=https://pubcode.archuser.org/universalblue/bazzite-firebadnofire
-    inner builder prune --all --force --max-used-space 30GB
 else
     echo "Would prune project-labeled dangling images older than 168 hours"
-    echo "Would prune unused BuildKit cache toward the 30 GB retention target"
 fi
 
 if [[ -d "${action_cache}" ]]; then

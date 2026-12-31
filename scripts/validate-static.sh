@@ -128,6 +128,7 @@ bash scripts/test-oci-publication.sh
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-registry-origin.py
 bash scripts/test-retry-once.sh
 bash scripts/test-ci-gc.sh
+bash scripts/test-ci-storage-preflight.sh
 
 python3 - <<'PY'
 from pathlib import Path
@@ -410,6 +411,8 @@ for required in (
     'MIN_RUNNER_FREE_BYTES: "64424509440"',
     'MIN_PUBLISH_FREE_BYTES: "42949672960"',
     'report_publish_failure "publication storage preflight"',
+    'bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"',
+    'bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"',
     'local_image="localhost/${IMAGE_NAME}:ci-${GITHUB_RUN_ID}-${run_attempt}"',
     "source scripts/oci-publication.sh",
     "sign_origin_image /tmp/cosign",
@@ -473,8 +476,8 @@ if cleanup_step.get("if") != "always()":
 cleanup_script = cleanup_step.get("run", "")
 for required in (
     'docker image inspect "${LOCAL_IMAGE}"',
-    '[[ "${reference_id}" != "${local_image_id}" ]]',
-    "shared caches were not pruned",
+    '[[ "$role" != ephemeral ]]',
+    'docker image rm "${LOCAL_IMAGE}"',
 ):
     if required not in cleanup_script:
         raise ValueError(f"build.yml: run-local cleanup is missing: {required}")
