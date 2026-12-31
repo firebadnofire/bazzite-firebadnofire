@@ -1,0 +1,30 @@
+name: Phase two storage validation
+on:
+  push:
+    branches: [ci/phase2-storage-validation]
+permissions:
+  contents: read
+jobs:
+  bounded-build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    container: node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    steps:
+      - name: Verify runtime
+        shell: bash
+        run: node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)'
+      - name: Check out validation files
+        uses: https://pubcode.archuser.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run bounded build and cleanup tests
+        shell: bash
+        run: bash phase2-probe/verify.sh
+      - name: Retain validation artifact
+        if: always()
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: phase2-storage-evidence
+          path: phase2-evidence/
+          retention-days: 1
+          if-no-files-found: error
