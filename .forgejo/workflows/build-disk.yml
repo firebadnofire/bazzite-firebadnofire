@@ -549,6 +549,9 @@ jobs:
               }
               echo "Confirmed cached and writable-store image IDs match"
               echo "Building from verified writable source ${BUILD_SOURCE_IMAGE}"
+              if [[ "${ARTIFACT_TYPE}" == anaconda-iso ]]; then
+                python3 /etc/containers/ci-fedora-repos.py
+              fi
               bootc-image-builder \
                 --type "${ARTIFACT_TYPE}" \
                 --rootfs btrfs \
@@ -561,6 +564,8 @@ jobs:
             "${container}:/etc/containers/writable-storage.conf"
           docker cp disk_config/ci-nested-containers.conf \
             "${container}:/etc/containers/ci-nested-containers.conf"
+          docker cp disk_config/ci-fedora-repos.py \
+            "${container}:/etc/containers/ci-fedora-repos.py"
           docker cp "${CONFIG_FILE}" "${container}:/config.toml"
           docker start --attach "${container}"
 

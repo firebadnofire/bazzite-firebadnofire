@@ -1,6 +1,6 @@
 name: Phase four Bazzite iso validation
 concurrency:
-  group: phase4-bazzite-guarded-iso
+  group: phase4-bazzite-fedora45-iso
   cancel-in-progress: false
 env:
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
@@ -556,6 +556,7 @@ jobs:
             }
             echo "Confirmed cached and writable-store image IDs match"
             echo "Building installer ISO from verified writable source ${BUILD_SOURCE_IMAGE}"
+            python3 /etc/containers/ci-fedora-repos.py
             bootc-image-builder \
               --type anaconda-iso \
               --rootfs btrfs \
@@ -568,6 +569,8 @@ jobs:
           "${container}:/etc/containers/writable-storage.conf"
         docker cp disk_config/ci-nested-containers.conf \
           "${container}:/etc/containers/ci-nested-containers.conf"
+        docker cp disk_config/ci-fedora-repos.py \
+          "${container}:/etc/containers/ci-fedora-repos.py"
         docker cp disk_config/iso.toml "${container}:/config.toml"
         docker start --attach "${container}"
 
@@ -721,6 +724,6 @@ jobs:
 'on':
   push:
     branches:
-    - ci/phase4-bazzite-media-guarded
+    - ci/phase4-bazzite-fedora45-media
 permissions:
   contents: read
