@@ -1,0 +1,698 @@
+name: Phase four Bazzite disk validation
+concurrency:
+  group: phase4-bazzite-disk
+  cancel-in-progress: false
+env:
+  IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
+  BIB_IMAGE: quay.io/centos-bootc/bootc-image-builder:latest@sha256:0c956023e79895db8bee8f7a973b6db5bae6d98d5f69db194135ca1649e51cd5
+  BIB_CACHE_VOLUME: phase4-bazzite-disk-${{ github.run_id }}-${{ github.run_attempt }}-cache
+  BIB_CACHE_LOCK_VOLUME: phase4-bazzite-disk-${{ github.run_id }}-${{ github.run_attempt }}-lock
+  DOCKER_SMOKE_IMAGE: docker.io/library/hello-world:latest@sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+jobs:
+  prepare:
+    name: Resolve stable image digest
+    runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.image.outputs.digest }}
+      daemon_id: ${{ steps.image.outputs.daemon_id }}
+    steps:
+    - name: Bootstrap Docker tooling
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates \
+          docker-buildx \
+          docker.io \
+          python3
+    - name: Check available runner storage before preparation
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        available="$(df --output=avail -B1 / | tail -n1)"
+        (( available >= 85899345920 )) || { echo "The runner requires 80 GiB available before media validation" >&2; exit 1; }
+        docker info --format 'Runner daemon {{.ID}}'
+    - name: Verify Docker access
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        [[ "$(uname -m)" == "x86_64" ]] || {
+          echo "error: disk artifacts only support x86_64" >&2
+          exit 1
+        }
+        docker info >/dev/null
+        docker buildx version
+        docker run --rm "${DOCKER_SMOKE_IMAGE}"
+    - name: Resolve the stable image digest
+      id: image
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        manifest_json="$(docker buildx imagetools inspect \
+          "${IMAGE_REPOSITORY}:stable" --format '{{json .Manifest}}')"
+        digest="$(python3 -c \
+          'import json, sys; print(json.load(sys.stdin)["digest"])' \
+          <<<"${manifest_json}")"
+        [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+          echo "error: registry returned an invalid stable digest: ${digest}" >&2
+          exit 1
+        }
+        docker buildx imagetools inspect "${IMAGE_REPOSITORY}@${digest}" >/dev/null
+        echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+        daemon_id="$(docker info --format '{{.ID}}')"
+        [[ -n "${daemon_id}" ]]
+        echo "daemon_id=${daemon_id}" >> "${GITHUB_OUTPUT}"
+        echo "Disk artifacts will use ${IMAGE_REPOSITORY}@${digest}"
+    - name: Warm the persistent bootc source-image cache
+      shell: bash
+      env:
+        IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+      run: |
+        set -Eeuo pipefail
+        [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+        source_image="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+        cache_container="phase4-disk-cache-warm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        cleanup() {
+          if docker container inspect "${cache_container}" >/dev/null 2>&1 && \
+            ! docker rm -f "${cache_container}" >/dev/null; then
+            echo "warning: could not remove ${cache_container}" >&2
+          fi
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        docker volume create \
+          --label bib-cache.role=image-store \
+          --label bib-cache.version=1 \
+          --label "phase4.validation.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+          "${BIB_CACHE_VOLUME}" >/dev/null
+        docker volume create \
+          --label bib-cache.role=lock \
+          --label bib-cache.version=1 \
+          --label "phase4.validation.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+          "${BIB_CACHE_LOCK_VOLUME}" >/dev/null
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.role"}}' \
+          "${BIB_CACHE_VOLUME}")" == image-store ]]
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.version"}}' \
+          "${BIB_CACHE_VOLUME}")" == 1 ]]
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.role"}}' \
+          "${BIB_CACHE_LOCK_VOLUME}")" == lock ]]
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.version"}}' \
+          "${BIB_CACHE_LOCK_VOLUME}")" == 1 ]]
+
+        docker create --name "${cache_container}" \
+          --label io.firebadnofire.ci.project=bazzite-firebadnofire \
+          --label io.firebadnofire.ci.role=ephemeral \
+          --label "io.firebadnofire.ci.created=$(date +%s)" \
+          --privileged \
+          --network host \
+          --security-opt label=type:unconfined_t \
+          --env "SOURCE_IMAGE=${source_image}" \
+          --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store" \
+          --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
+          --entrypoint /usr/bin/bash \
+          "${BIB_IMAGE}" -c '
+            set -Eeuo pipefail
+            exec 9>/var/cache/bib-cache-lock/store.lock
+            echo "Waiting for exclusive bootc source-cache lock"
+            flock --exclusive 9
+            echo "Persistent cache before pull:"
+            podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman \
+              --storage-driver overlay images --digests --no-trunc
+            echo "Refreshing exact source image ${SOURCE_IMAGE}"
+            podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman \
+              --storage-driver overlay pull "${SOURCE_IMAGE}"
+            podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman \
+              --storage-driver overlay image exists "${SOURCE_IMAGE}"
+            podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman \
+              --storage-driver overlay image inspect --format \
+              "Cached source: id={{.Id}} digest={{.Digest}}" "${SOURCE_IMAGE}"
+            current_id="$(podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman --storage-driver overlay \
+              image inspect --format "{{.Id}}" "${SOURCE_IMAGE}")"
+            echo "Persistent cache after pull:"
+            podman --root /var/cache/bib-image-store \
+              --runroot /run/bib-cache-podman \
+              --storage-driver overlay images --digests --no-trunc
+            du -sh /var/cache/bib-image-store
+          ' >/dev/null
+        docker start --attach "${cache_container}"
+    timeout-minutes: 105
+  disk:
+    name: ${{ matrix.artifact }} (x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - artifact: qcow2
+          type: qcow2
+          config: disk_config/disk.toml
+          source: output/qcow2/disk.qcow2
+          extension: qcow2
+        - artifact: installer-iso
+          type: anaconda-iso
+          config: disk_config/iso.toml
+          source: output/bootiso/install.iso
+          extension: iso
+      max-parallel: 1
+    steps:
+    - name: Bootstrap the bare Ubuntu runner
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates \
+          curl \
+          docker-buildx \
+          docker.io \
+          git \
+          xz-utils
+
+        readonly node_version=v24.22.2
+        readonly node_archive="node-${node_version}-linux-x64.tar.xz"
+        readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+        curl --fail --location --silent --show-error \
+          --output "/tmp/${node_archive}" \
+          "https://nodejs.org/dist/${node_version}/${node_archive}"
+        printf '%s  %s\n' "${node_sha256}" "/tmp/${node_archive}" | \
+          sha256sum --check --strict
+        ${SUDO} tar --extract --xz --file "/tmp/${node_archive}" \
+          --directory /usr/local --strip-components=1
+        node --version
+    - name: Check out the exact triggering revision
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+        : "${GITHUB_REF:?Forgejo did not provide GITHUB_REF}"
+        : "${GITHUB_SHA:?Forgejo did not provide GITHUB_SHA}"
+        repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+        cd "${GITHUB_WORKSPACE}"
+        git init
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "${repository}"
+        else
+          git remote add origin "${repository}"
+        fi
+        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git checkout --detach "${GITHUB_SHA}"
+        [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+    - name: Enforce the dedicated 60 GiB build floor
+      shell: bash
+      run: bash scripts/ci-storage-preflight.sh 64424509440
+    - name: Verify privileged x86_64 Docker runner
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        [[ "$(uname -m)" == "x86_64" ]] || {
+          echo "error: disk artifacts only support x86_64" >&2
+          exit 1
+        }
+        command -v docker >/dev/null || {
+          echo "error: the Ubuntu job container does not have a Docker client" >&2
+          exit 1
+        }
+        docker --version
+        if [[ -n "${DOCKER_HOST:-}" ]]; then
+          echo "Docker endpoint: configured through DOCKER_HOST"
+        elif [[ -S /var/run/docker.sock ]]; then
+          stat --format='Docker socket: mode=%a uid=%u gid=%g' \
+            /var/run/docker.sock
+        else
+          echo "error: no DOCKER_HOST or Docker UNIX socket is available in the job container" >&2
+          exit 1
+        fi
+        if ! docker info >/dev/null; then
+          echo "error: the Docker client is installed, but this job container cannot access a Docker daemon" >&2
+          echo "error: configure an isolated DinD endpoint in Forgejo Runner; do not make the host socket world-writable" >&2
+          id >&2
+          if [[ -e /var/run/docker.sock ]]; then
+            stat --format='error: socket mode=%a uid=%u gid=%g' \
+              /var/run/docker.sock >&2
+          fi
+          exit 1
+        fi
+        docker info --format \
+          'Docker daemon: version={{.ServerVersion}} storage-driver={{.Driver}} root={{.DockerRootDir}}'
+        docker buildx version
+        docker run --rm "${DOCKER_SMOKE_IMAGE}"
+        docker run --rm --privileged "${BIB_IMAGE}" --version
+        docker run --rm --privileged --entrypoint /usr/bin/bash \
+          "${BIB_IMAGE}" -c \
+          'command -v podman; command -v flock; command -v bootc-image-builder; cp --help | grep -F -- "--reflink"'
+    - name: Verify the shared handoff daemon before building
+      shell: bash
+      env:
+        IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+        HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
+      run: bash scripts/disk-handoff.sh check
+    - name: Build ${{ matrix.artifact }}
+      shell: bash
+      env:
+        ARTIFACT_TYPE: ${{ matrix.type }}
+        CONFIG_FILE: ${{ matrix.config }}
+        IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+        OUTPUT_EXTENSION: ${{ matrix.extension }}
+        OUTPUT_SOURCE: ${{ matrix.source }}
+      run: |
+        set -Eeuo pipefail
+        [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+        source_image="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+        build_source_image="localhost/bazzite-firebadnofire-build-source:cached"
+        output_volume="bib-output-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
+        storage_volume="bib-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
+        container="bib-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
+        helper="${container}-copy"
+        storage_helper="${container}-storage"
+        diagnostic_helper="${container}-diagnostics"
+        created_epoch="$(date +%s)"
+        ci_labels=(
+          --label io.firebadnofire.ci.project=bazzite-firebadnofire
+          --label io.firebadnofire.ci.role=ephemeral
+          --label "io.firebadnofire.ci.created=${created_epoch}"
+        )
+        cleanup() {
+          for cleanup_container in \
+            "${container}" \
+            "${helper}" \
+            "${storage_helper}" \
+            "${diagnostic_helper}"; do
+            if docker container inspect "${cleanup_container}" >/dev/null 2>&1 && \
+              ! docker rm -f "${cleanup_container}" >/dev/null; then
+              echo "warning: could not remove ${cleanup_container}" >&2
+            fi
+          done
+          for cleanup_volume in "${output_volume}" "${storage_volume}"; do
+            if docker volume inspect "${cleanup_volume}" >/dev/null 2>&1 && \
+              ! docker volume rm "${cleanup_volume}" >/dev/null; then
+              echo "warning: could not remove ${cleanup_volume}" >&2
+            fi
+          done
+        }
+        diagnose_storage() {
+          if ! docker volume inspect "${storage_volume}"; then
+            echo "error: Docker storage volume is unavailable: ${storage_volume}" >&2
+            return 1
+          fi
+          docker create --name "${diagnostic_helper}" "${ci_labels[@]}" \
+            --privileged \
+            --network host \
+            --security-opt label=type:unconfined_t \
+            --env "SOURCE_IMAGE=${source_image}" \
+            --env "BUILD_SOURCE_IMAGE=${build_source_image}" \
+            --volume "${storage_volume}:/var/lib/containers/storage" \
+            --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
+            --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
+            --entrypoint /usr/bin/bash \
+            "${BIB_IMAGE}" -c '
+              set -Eeuo pipefail
+              exec 9>/var/cache/bib-cache-lock/store.lock
+              flock --shared 9
+              echo "Podman store diagnostics:"
+              podman info --debug
+              echo "Writable and read-only cached images:"
+              podman images --digests --no-trunc
+              podman image exists "${SOURCE_IMAGE}"
+              podman image inspect --format \
+                "id={{.Id}} digest={{.Digest}}" "${SOURCE_IMAGE}"
+              if podman image exists "${BUILD_SOURCE_IMAGE}"; then
+                cached_image_id="$(podman image inspect --format "{{.Id}}" \
+                  "${SOURCE_IMAGE}")"
+                writable_image_id="$(podman image inspect --format "{{.Id}}" \
+                  "${BUILD_SOURCE_IMAGE}")"
+                echo "Writable build source: ${BUILD_SOURCE_IMAGE}"
+                echo "Writable build source image ID: ${writable_image_id}"
+                if [[ "${cached_image_id}" == "${writable_image_id}" ]]; then
+                  echo "Cached and writable-store image IDs match"
+                else
+                  echo "warning: cached and writable-store image IDs differ" >&2
+                fi
+              else
+                echo "Writable build source is not present: ${BUILD_SOURCE_IMAGE}"
+              fi
+              echo "Writable storage directories:"
+              find /var/lib/containers/storage \
+                -mindepth 1 -maxdepth 2 -type d -print | sort | sed -n '1,80p'
+              df -hT /var/lib/containers/storage
+              du -sh /var/cache/bib-image-store
+            ' >/dev/null
+          docker cp disk_config/ci-storage.conf \
+            "${diagnostic_helper}:/etc/containers/storage.conf"
+          docker start --attach "${diagnostic_helper}"
+        }
+        on_exit() {
+          status=$?
+          if [[ "${status}" -ne 0 ]] && \
+            docker volume inspect "${storage_volume}" >/dev/null 2>&1; then
+            echo "error: disk build failed; collecting container-storage diagnostics" >&2
+            if ! diagnose_storage; then
+              echo "warning: container-storage diagnostics also failed" >&2
+            fi
+          fi
+          cleanup
+          exit "${status}"
+        }
+        trap on_exit EXIT
+
+        docker volume create "${ci_labels[@]}" "${output_volume}" >/dev/null
+        docker volume create "${ci_labels[@]}" "${storage_volume}" >/dev/null
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.role"}}' \
+          "${BIB_CACHE_VOLUME}")" == image-store ]]
+        [[ "$(docker volume inspect --format '{{index .Labels "bib-cache.role"}}' \
+          "${BIB_CACHE_LOCK_VOLUME}")" == lock ]]
+
+        echo "Verifying ${source_image} in the persistent read-only cache"
+        docker create --name "${storage_helper}" "${ci_labels[@]}" \
+          --privileged \
+          --network host \
+          --security-opt label=type:unconfined_t \
+          --env "SOURCE_IMAGE=${source_image}" \
+          --volume "${storage_volume}:/var/lib/containers/storage" \
+          --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
+          --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
+          --entrypoint /usr/bin/bash \
+          "${BIB_IMAGE}" -c '
+            set -Eeuo pipefail
+            exec 9>/var/cache/bib-cache-lock/store.lock
+            flock --shared 9
+            podman image exists "${SOURCE_IMAGE}"
+            podman image inspect --format \
+              "Cache reuse: id={{.Id}} digest={{.Digest}}" \
+              "${SOURCE_IMAGE}"
+            echo "Read-only images visible through additionalimagestores:"
+            podman images --filter readonly=true --digests --no-trunc
+          ' >/dev/null
+        docker cp disk_config/ci-storage.conf \
+          "${storage_helper}:/etc/containers/storage.conf"
+        docker start --attach "${storage_helper}"
+        docker rm "${storage_helper}" >/dev/null
+        diagnose_storage
+        docker rm "${diagnostic_helper}" >/dev/null
+
+        docker create --name "${container}" "${ci_labels[@]}" \
+          --privileged \
+          --network host \
+          --security-opt label=type:unconfined_t \
+          --env "ARTIFACT_TYPE=${ARTIFACT_TYPE}" \
+          --env "BUILD_SOURCE_IMAGE=${build_source_image}" \
+          --env "SOURCE_IMAGE=${source_image}" \
+          --volume "${output_volume}:/output" \
+          --volume "${storage_volume}:/var/lib/containers/storage" \
+          --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
+          --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
+          --entrypoint /usr/bin/bash \
+          "${BIB_IMAGE}" \
+          -c '
+            set -Eeuo pipefail
+            exec 9>/var/cache/bib-cache-lock/store.lock
+            echo "Waiting for shared bootc source-cache lock"
+            flock --shared 9
+            podman image exists "${SOURCE_IMAGE}"
+            cached_image_id="$(podman image inspect --format "{{.Id}}" \
+              "${SOURCE_IMAGE}")"
+            [[ -n "${cached_image_id}" ]]
+            echo "Canonical registry source: ${SOURCE_IMAGE}"
+            echo "Cached source image ID: ${cached_image_id}"
+
+            echo "Writable images before source promotion:"
+            podman images --filter readonly=false --digests --no-trunc
+            mapfile -t writable_image_ids_before < <(
+              podman images --filter readonly=false --no-trunc \
+                --format "{{.Id}}" | sort -u
+            )
+            mapfile -t existing_build_source_ids < <(
+              podman images --filter readonly=false --no-trunc \
+                --filter "reference=${BUILD_SOURCE_IMAGE}" \
+                --format "{{.Id}}" | sort -u
+            )
+            [[ "${#existing_build_source_ids[@]}" -le 1 ]] || {
+              echo "error: local build source resolves to multiple writable images" >&2
+              exit 1
+            }
+
+            build_source_already_present=false
+            if [[ "${#existing_build_source_ids[@]}" -eq 1 ]]; then
+              existing_build_source_id="$(podman image inspect \
+                --format "{{.Id}}" "${BUILD_SOURCE_IMAGE}")"
+              [[ "${existing_build_source_ids[0]}" == \
+                "${existing_build_source_id}" ]]
+              [[ "${existing_build_source_id}" == "${cached_image_id}" ]] || {
+                echo "error: existing local build source does not match the digest-pinned cached image" >&2
+                exit 1
+              }
+              build_source_already_present=true
+              echo "Existing writable build source already matches cached image ID"
+            else
+              [[ "${#writable_image_ids_before[@]}" -eq 0 ]] || {
+                echo "error: writable store contains images but not the expected local build source" >&2
+                exit 1
+              }
+
+              # Reflink only immutable containers/storage image data. Podman
+              # may already have initialized these directories and its libpod
+              # database; zero writable images makes merging image data safe.
+              echo "Promoting cached image data into the writable store with reflinks"
+              for image_store_path in overlay overlay-images overlay-layers; do
+                [[ -d "/var/cache/bib-image-store/${image_store_path}" ]] || {
+                  echo "error: cached image store is missing ${image_store_path}" >&2
+                  exit 1
+                }
+                install -d "/var/lib/containers/storage/${image_store_path}"
+                cp -a --reflink=always \
+                  "/var/cache/bib-image-store/${image_store_path}/." \
+                  "/var/lib/containers/storage/${image_store_path}/"
+              done
+            fi
+
+            # Make osbuild resolve layers only from the complete writable copy.
+            install -m 0644 /etc/containers/writable-storage.conf \
+              /etc/containers/storage.conf
+            podman image exists "${SOURCE_IMAGE}"
+            writable_source_image_id="$(podman image inspect \
+              --format "{{.Id}}" "${SOURCE_IMAGE}")"
+            [[ "${writable_source_image_id}" == "${cached_image_id}" ]] || {
+              echo "error: writable canonical source does not match the cached image ID" >&2
+              exit 1
+            }
+            echo "Writable store resolves canonical source: ${SOURCE_IMAGE}"
+            if [[ "${build_source_already_present}" == false ]]; then
+              podman tag "${SOURCE_IMAGE}" "${BUILD_SOURCE_IMAGE}"
+            fi
+            podman image exists "${BUILD_SOURCE_IMAGE}"
+            writable_image_id="$(podman image inspect --format "{{.Id}}" \
+              "${BUILD_SOURCE_IMAGE}")"
+            mapfile -t writable_image_ids < <(
+              podman images --filter readonly=false \
+                --filter "reference=${BUILD_SOURCE_IMAGE}" --format "{{.Id}}"
+            )
+            [[ "${#writable_image_ids[@]}" -eq 1 ]]
+            [[ "${writable_image_ids[0]}" == "${writable_image_id}" ]]
+            echo "Writable build source: ${BUILD_SOURCE_IMAGE}"
+            echo "Writable build source image ID: ${writable_image_id}"
+            [[ "${writable_source_image_id}" == "${writable_image_id}" && \
+              "${cached_image_id}" == "${writable_image_id}" ]] || {
+              echo "error: writable build source does not match the digest-pinned cached image" >&2
+              exit 1
+            }
+            echo "Confirmed cached and writable-store image IDs match"
+            echo "Building from verified writable source ${BUILD_SOURCE_IMAGE}"
+            bootc-image-builder \
+              --type "${ARTIFACT_TYPE}" \
+              --rootfs btrfs \
+              --use-librepo=true \
+              "${BUILD_SOURCE_IMAGE}"
+          ' >/dev/null
+        docker cp disk_config/ci-storage.conf \
+          "${container}:/etc/containers/storage.conf"
+        docker cp disk_config/ci-writable-storage.conf \
+          "${container}:/etc/containers/writable-storage.conf"
+        docker cp "${CONFIG_FILE}" "${container}:/config.toml"
+        docker start --attach "${container}"
+
+        mkdir -p output release-input
+        docker create --name "${helper}" "${ci_labels[@]}" \
+          --volume "${output_volume}:/output:ro" \
+          --entrypoint /usr/bin/true "${BIB_IMAGE}" >/dev/null
+        docker cp "${helper}:/output/." output/
+
+        [[ -s "${OUTPUT_SOURCE}" ]] || {
+          echo "error: bootc-image-builder did not produce ${OUTPUT_SOURCE}" >&2
+          find output -maxdepth 3 -type f -print >&2
+          exit 1
+        }
+        short_sha="${GITHUB_SHA:0:12}"
+        digest_hex="${IMAGE_DIGEST#sha256:}"
+        install -m 0644 "${OUTPUT_SOURCE}" \
+          "release-input/bazzite-firebadnofire-${short_sha}-${digest_hex:0:12}.${OUTPUT_EXTENSION}"
+    - name: Stage ${{ matrix.artifact }} on the dedicated Docker daemon
+      shell: bash
+      env:
+        IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+        HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
+        OUTPUT_EXTENSION: ${{ matrix.extension }}
+      run: bash scripts/disk-handoff.sh stage "${OUTPUT_EXTENSION}"
+    timeout-minutes: 105
+  release:
+    name: Verify local media handoff and checksums
+    needs:
+    - prepare
+    - disk
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+      HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
+    steps:
+    - name: Bootstrap release tooling
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates \
+          curl \
+          docker.io \
+          git \
+          gnupg \
+          jq \
+          xz-utils
+
+        readonly node_version=v24.22.2
+        readonly node_archive="node-${node_version}-linux-x64.tar.xz"
+        readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+        curl --fail --location --silent --show-error \
+          --output "/tmp/${node_archive}" \
+          "https://nodejs.org/dist/${node_version}/${node_archive}"
+        printf '%s  %s\n' "${node_sha256}" "/tmp/${node_archive}" | \
+          sha256sum --check --strict
+        ${SUDO} tar --extract --xz --file "/tmp/${node_archive}" \
+          --directory /usr/local --strip-components=1
+        node --version
+    - name: Check out the exact triggering revision
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+        : "${GITHUB_REF:?Forgejo did not provide GITHUB_REF}"
+        : "${GITHUB_SHA:?Forgejo did not provide GITHUB_SHA}"
+        repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+        cd "${GITHUB_WORKSPACE}"
+        git init
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "${repository}"
+        else
+          git remote add origin "${repository}"
+        fi
+        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git checkout --detach "${GITHUB_SHA}"
+        [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+    - name: Enforce the dedicated 40 GiB publication floor
+      shell: bash
+      run: bash scripts/ci-storage-preflight.sh 42949672960
+    - name: Require both matrix builds and verify local handoff
+      shell: bash
+      env:
+        DISK_RESULT: ${{ needs.disk.result }}
+      run: |
+        set -Eeuo pipefail
+        [[ "${DISK_RESULT}" == success ]] || {
+          echo "error: both matrix builds must succeed before signing or publishing" >&2
+          exit 1
+        }
+        bash scripts/disk-handoff.sh collect
+    - name: Assemble and checksum the release
+      id: metadata
+      shell: bash
+      env:
+        IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+      run: |
+        set -Eeuo pipefail
+        short_sha="${GITHUB_SHA:0:12}"
+        digest_hex="${IMAGE_DIGEST#sha256:}"
+        release_id="${short_sha}-${digest_hex:0:12}"
+        qcow2="bazzite-firebadnofire-${release_id}.qcow2"
+        iso="bazzite-firebadnofire-${release_id}.iso"
+        [[ -s "release/${qcow2}" ]]
+        [[ -s "release/${iso}" ]]
+
+        mapfile -d '' -t payloads < <(
+          find release -maxdepth 1 -type f -print0 | sort -z
+        )
+        [[ "${#payloads[@]}" -eq 2 ]] || {
+          echo "error: expected exactly the QCOW2 and ISO before signing" >&2
+          find release -maxdepth 1 -type f -print >&2
+          exit 1
+        }
+
+        (
+          cd release
+          sha256sum "${qcow2}" "${iso}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+        )
+        [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+        echo "release_id=${release_id}" >> "${GITHUB_OUTPUT}"
+    - name: Record each verified media payload
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        cd release
+        sha256sum --check --strict SHA256SUMS
+        find . -maxdepth 1 \( -name '*.iso' -o -name '*.qcow2' \) -type f -printf '%s bytes %f\n'
+    - name: Clean up this run's disk handoff volumes
+      if: ${{ always() }}
+      shell: bash
+      run: bash scripts/disk-handoff.sh cleanup
+    - name: Clean up this validation attempt’s private cache
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        scope="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        for volume in "$BIB_CACHE_VOLUME" "$BIB_CACHE_LOCK_VOLUME"; do
+          [[ "$volume" == phase4-bazzite-*"-$scope-"* ]]
+          if docker volume inspect "$volume" >/dev/null 2>&1; then
+            [[ "$(docker volume inspect --format '{{index .Labels "phase4.validation.run"}}' "$volume")" == "$scope" ]]
+            docker volume rm "$volume"
+          fi
+        done
+      if: always()
+    timeout-minutes: 105
+'on':
+  push:
+    branches:
+    - ci/phase4-bazzite-media-validation
+permissions:
+  contents: read

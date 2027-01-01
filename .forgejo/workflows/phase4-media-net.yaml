@@ -1,0 +1,430 @@
+name: Phase four Bazzite net validation
+concurrency:
+  group: phase4-bazzite-net
+  cancel-in-progress: false
+env:
+  IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
+  IMAGE_MIRROR: ghcr.io/firebadnofire/bazzite-firebadnofire
+  IMAGE_BUILDER_IMAGE: ghcr.io/osbuild/image-builder-cli:latest@sha256:8e60767c0d4af3ec8bb854e531005c5d333418b7944ca44fc9a72b99abe65d33
+  BIB_IMAGE: ghcr.io/osbuild/image-builder-cli:latest@sha256:8e60767c0d4af3ec8bb854e531005c5d333418b7944ca44fc9a72b99abe65d33
+  DOCKER_SMOKE_IMAGE: docker.io/library/hello-world:latest@sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+jobs:
+  prepare:
+    name: Verify current registry streams
+    runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.image.outputs.digest }}
+      release_date: ${{ steps.image.outputs.release_date }}
+      daemon_id: ${{ steps.image.outputs.daemon_id }}
+    steps:
+    - name: Bootstrap Docker tooling
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates docker-buildx docker.io python3
+    - name: Check available runner storage before preparation
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        available="$(df --output=avail -B1 / | tail -n1)"
+        (( available >= 85899345920 )) || { echo "The runner requires 80 GiB available before media validation" >&2; exit 1; }
+        docker info --format 'Runner daemon {{.ID}}'
+    - name: Verify Docker and Image Builder access
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        [[ "$(uname -m)" == x86_64 ]] || {
+          echo "error: network installer builds only support x86_64" >&2
+          exit 1
+        }
+        docker info >/dev/null
+        docker buildx version
+        docker run --rm "${DOCKER_SMOKE_IMAGE}"
+        docker run --rm --privileged "${IMAGE_BUILDER_IMAGE}" version
+    - name: Resolve the preferred GHCR stream and audit Pubcode
+      id: image
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        resolve_digest() {
+          local repository="$1"
+          local manifest_json digest
+          manifest_json="$(docker buildx imagetools inspect \
+            "${repository}:stable" --format '{{json .Manifest}}')"
+          digest="$(python3 -c \
+            'import json, sys; print(json.load(sys.stdin)["digest"])' \
+            <<<"${manifest_json}")"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "error: ${repository}:stable returned an invalid digest: ${digest}" >&2
+            exit 1
+          }
+          docker buildx imagetools inspect "${repository}@${digest}" >/dev/null
+          printf '%s\n' "${digest}"
+        }
+
+        preferred_log="$(mktemp)"
+        fallback_log="$(mktemp)"
+        trap 'rm -f "${preferred_log}" "${fallback_log}"' EXIT
+        if selected_digest="$(resolve_digest "${IMAGE_MIRROR}" 2>"${preferred_log}")"; then
+          selected_repository="${IMAGE_MIRROR}"
+          if fallback_digest="$(resolve_digest "${IMAGE_REPOSITORY}" 2>"${fallback_log}")"; then
+            [[ "${selected_digest}" == "${fallback_digest}" ]] || {
+              echo "error: reachable stable tags are not synchronized across GHCR and Pubcode" >&2
+              echo "error: ghcr=${selected_digest} pubcode=${fallback_digest}" >&2
+              exit 1
+            }
+            echo "Verified synchronized Pubcode fallback: ${fallback_digest}"
+          else
+            echo "warning: Pubcode fallback could not be audited; GHCR installation remains available" >&2
+            sed -n '1,20p' "${fallback_log}" >&2
+          fi
+        else
+          echo "warning: preferred GHCR endpoint is unavailable; falling back to Pubcode" >&2
+          sed -n '1,20p' "${preferred_log}" >&2
+          selected_digest="$(resolve_digest "${IMAGE_REPOSITORY}")"
+          selected_repository="${IMAGE_REPOSITORY}"
+        fi
+        [[ "${selected_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+          echo "error: selected stable digest is invalid: ${selected_digest}" >&2
+          exit 1
+        }
+        release_date="$(date -u +%F)"
+        [[ "${release_date}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+        daemon_id="$(docker info --format '{{.ID}}')"
+        [[ -n "${daemon_id}" ]]
+        {
+          echo "digest=${selected_digest}"
+          echo "release_date=${release_date}"
+          echo "daemon_id=${daemon_id}"
+        } >> "${GITHUB_OUTPUT}"
+        echo "Network installer snapshot: ${selected_repository}@${selected_digest}"
+        echo "The ISO will resolve :stable again after boot."
+    timeout-minutes: 105
+  netiso:
+    name: Minimal network installer ISO (x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+      RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+      HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
+      HANDOFF_FORMATS: netiso
+    steps:
+    - name: Bootstrap the bare Ubuntu runner
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates docker.io git squashfs-tools xorriso
+    - name: Check out the exact triggering revision
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+        : "${GITHUB_REF:?Forgejo did not provide GITHUB_REF}"
+        : "${GITHUB_SHA:?Forgejo did not provide GITHUB_SHA}"
+        repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+        cd "${GITHUB_WORKSPACE}"
+        git init
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "${repository}"
+        else
+          git remote add origin "${repository}"
+        fi
+        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git checkout --detach "${GITHUB_SHA}"
+        [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+    - name: Enforce the dedicated 60 GiB build floor
+      shell: bash
+      run: bash scripts/ci-storage-preflight.sh 64424509440
+    - name: Verify the shared privileged Docker runner
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        [[ "$(uname -m)" == x86_64 ]]
+        docker info >/dev/null
+        [[ "$(docker info --format '{{.ID}}')" == "${HANDOFF_DAEMON_ID}" ]] || {
+          echo "error: prepare and build jobs reached different Docker daemons" >&2
+          exit 1
+        }
+        docker run --rm --privileged "${IMAGE_BUILDER_IMAGE}" version
+        bash scripts/disk-handoff.sh check
+    - name: Build the network-only installer ISO
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        output_volume="netiso-output-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        storage_volume="netiso-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        container="netiso-builder-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        helper="${container}-copy"
+        created_epoch="$(date +%s)"
+        ci_labels=(
+          --label io.firebadnofire.ci.project=bazzite-firebadnofire
+          --label io.firebadnofire.ci.role=ephemeral
+          --label "io.firebadnofire.ci.created=${created_epoch}"
+        )
+        build_context=""
+        cleanup() {
+          if [[ -n "${build_context}" ]]; then
+            rm -rf -- "${build_context}" || echo "warning: could not remove the network ISO build context" >&2
+          fi
+          for name in "${container}" "${helper}"; do
+            if docker container inspect "${name}" >/dev/null 2>&1 && \
+              ! docker rm -f "${name}" >/dev/null; then
+              echo "warning: could not remove ${name}" >&2
+            fi
+          done
+          for name in "${output_volume}" "${storage_volume}"; do
+            if docker volume inspect "${name}" >/dev/null 2>&1 && \
+              ! docker volume rm "${name}" >/dev/null; then
+              echo "warning: could not remove ${name}" >&2
+            fi
+          done
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        build_context="$(mktemp -d)"
+        install -d -m 0755 \
+          "${build_context}/system_files/etc/containers/registries.conf.d"
+        cp -a network-installer "${build_context}/network-installer"
+        cp -a \
+          system_files/etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf \
+          "${build_context}/system_files/etc/containers/registries.conf.d"/
+        docker volume create "${ci_labels[@]}" "${output_volume}" >/dev/null
+        docker volume create "${ci_labels[@]}" "${storage_volume}" >/dev/null
+        docker create --name "${container}" "${ci_labels[@]}" \
+          --privileged \
+          --network host \
+          --security-opt label=type:unconfined_t \
+          --volume "${output_volume}:/output" \
+          --volume "${storage_volume}:/var/lib/containers/storage" \
+          --entrypoint /usr/bin/bash \
+          "${IMAGE_BUILDER_IMAGE}" -c '
+            set -Eeuo pipefail
+            cd /workspace
+            podman build --pull=always \
+              --tag localhost/bazzite-firebadnofire-net-installer:ci \
+              --file network-installer/Containerfile .
+            podman image inspect localhost/bazzite-firebadnofire-net-installer:ci
+            image-builder build \
+              --output-dir /output \
+              --bootc-ref localhost/bazzite-firebadnofire-net-installer:ci \
+              --bootc-default-fs btrfs \
+              bootc-generic-iso
+          ' >/dev/null
+        docker cp "${build_context}/." "${container}:/workspace"
+        docker start --attach "${container}"
+
+        rm -rf output/netiso
+        mkdir -p output/netiso
+        docker create --name "${helper}" "${ci_labels[@]}" \
+          --volume "${output_volume}:/output:ro" \
+          --entrypoint /usr/bin/true "${IMAGE_BUILDER_IMAGE}" >/dev/null
+        docker cp "${helper}:/output/." output/netiso/
+        docker rm "${helper}" >/dev/null
+
+        mapfile -d '' -t isos < <(find output/netiso -type f -name '*.iso' -print0)
+        [[ "${#isos[@]}" -eq 1 ]] || {
+          echo "error: Image Builder must produce exactly one ISO" >&2
+          find output/netiso -maxdepth 3 -type f -print >&2
+          exit 1
+        }
+        printf '%s\n' "${isos[0]}" > output/netiso/iso-path
+    - name: Prove the ISO contains no workstation OCI payload
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        iso="$(cat output/netiso/iso-path)"
+        [[ -s "${iso}" && ! -L "${iso}" ]]
+        inspection="$(mktemp -d)"
+        trap 'rm -rf "${inspection}"' EXIT
+
+        xorriso -indev "${iso}" -find / -type f | \
+          sed -e "s/^'//" -e "s/'$//" > "${inspection}/iso-files"
+        if grep -Eq '^/(container|ostree|payload)(/|$)' "${inspection}/iso-files"; then
+          echo "error: ISO contains a top-level embedded operating-system payload" >&2
+          cat "${inspection}/iso-files" >&2
+          exit 1
+        fi
+        xorriso -osirrox on -indev "${iso}" \
+          -extract /LiveOS/squashfs.img "${inspection}/squashfs.img"
+        unsquashfs -ll "${inspection}/squashfs.img" > "${inspection}/squashfs-files"
+        if awk '$1 !~ /^d/ && $NF ~ /^squashfs-root\/var\/lib\/containers\/storage\// { found=1 } END { exit !found }' \
+            "${inspection}/squashfs-files"; then
+          echo "error: installer squashfs contains an embedded container payload" >&2
+          exit 1
+        fi
+        if grep -Eq '[[:space:]]squashfs-root/sysroot/ostree/repo(/|$)' \
+            "${inspection}/squashfs-files"; then
+          echo "error: installer squashfs contains its own OSTree repository" >&2
+          exit 1
+        fi
+        unsquashfs -cat "${inspection}/squashfs.img" \
+          usr/share/anaconda/interactive-defaults.ks > "${inspection}/installer.ks"
+        grep -Fqx \
+          'bootc --source-imgref registry:ghcr.io/firebadnofire/bazzite-firebadnofire:stable --target-imgref pubcode.archuser.org/universalblue/bazzite-firebadnofire:stable' \
+          "${inspection}/installer.ks"
+        unsquashfs -cat "${inspection}/squashfs.img" \
+          etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf \
+          > "${inspection}/registries.conf"
+        grep -Fq 'location = "pubcode.archuser.org/universalblue/bazzite-firebadnofire"' \
+          "${inspection}/registries.conf"
+        grep -Fq 'location = "ghcr.io/firebadnofire/bazzite-firebadnofire"' \
+          "${inspection}/registries.conf"
+        grep -A4 -F "[[registry]]" "${inspection}/registries.conf" | \
+          grep -Fqx 'location = "pubcode.archuser.org/universalblue/bazzite-firebadnofire"'
+        grep -A4 -F "[[registry.mirror]]" "${inspection}/registries.conf" | \
+          grep -Fqx 'location = "ghcr.io/firebadnofire/bazzite-firebadnofire"'
+        echo "Verified network-only installer payload and canonical/mirror configuration"
+    - name: Report size and stage the ISO
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        iso="$(cat output/netiso/iso-path)"
+        bytes="$(stat --format='%s' -- "${iso}")"
+        [[ "${bytes}" =~ ^[1-9][0-9]*$ ]]
+        printf 'Network installer ISO: %s bytes (%s)\n' \
+          "${bytes}" "$(numfmt --to=iec-i --suffix=B "${bytes}")"
+
+        short_sha="${GITHUB_SHA:0:12}"
+        digest_hex="${IMAGE_DIGEST#sha256:}"
+        [[ "${RELEASE_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+        mkdir -p release-input
+        install -m 0644 "${iso}" \
+          "release-input/bazzite-firebadnofire-${RELEASE_DATE}-${short_sha}-${digest_hex:0:12}.net.iso"
+        bash scripts/disk-handoff.sh stage netiso
+    timeout-minutes: 105
+  release:
+    name: Verify local media handoff and checksums
+    needs:
+    - prepare
+    - netiso
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
+      RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+      HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
+      HANDOFF_FORMATS: netiso
+    steps:
+    - name: Bootstrap release tooling
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates curl docker.io git gnupg jq xz-utils
+
+        readonly node_version=v24.22.2
+        readonly node_archive="node-${node_version}-linux-x64.tar.xz"
+        readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+        curl --fail --location --silent --show-error \
+          --output "/tmp/${node_archive}" \
+          "https://nodejs.org/dist/${node_version}/${node_archive}"
+        printf '%s  %s\n' "${node_sha256}" "/tmp/${node_archive}" | \
+          sha256sum --check --strict
+        ${SUDO} tar --extract --xz --file "/tmp/${node_archive}" \
+          --directory /usr/local --strip-components=1
+        node --version
+        docker info >/dev/null
+    - name: Check out the exact triggering revision
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+        repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+        cd "${GITHUB_WORKSPACE}"
+        git init
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "${repository}"
+        else
+          git remote add origin "${repository}"
+        fi
+        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git checkout --detach "${GITHUB_SHA}"
+        [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+    - name: Enforce the dedicated 40 GiB publication floor
+      shell: bash
+      run: bash scripts/ci-storage-preflight.sh 42949672960
+    - name: Require the network ISO build and verify local handoff
+      shell: bash
+      env:
+        NETISO_RESULT: ${{ needs.netiso.result }}
+      run: |
+        set -Eeuo pipefail
+        [[ "${NETISO_RESULT}" == success ]] || {
+          echo "error: the network ISO build must succeed before signing or publishing" >&2
+          exit 1
+        }
+        bash scripts/disk-handoff.sh collect
+    - name: Assemble and checksum the network ISO release
+      id: metadata
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        short_sha="${GITHUB_SHA:0:12}"
+        digest_hex="${IMAGE_DIGEST#sha256:}"
+        release_id="${short_sha}-${digest_hex:0:12}"
+        [[ "${RELEASE_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+        iso="bazzite-firebadnofire-${RELEASE_DATE}-${release_id}.net.iso"
+        [[ -s "release/${iso}" ]]
+        [[ "$(find release -maxdepth 1 -type f | wc -l)" -eq 1 ]] || {
+          echo "error: expected only the unsigned network ISO before checksumming" >&2
+          find release -maxdepth 1 -type f -print >&2
+          exit 1
+        }
+        (
+          cd release
+          sha256sum "${iso}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+        )
+        echo "release_id=${release_id}" >> "${GITHUB_OUTPUT}"
+        echo "iso=${iso}" >> "${GITHUB_OUTPUT}"
+    - name: Record each verified media payload
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        cd release
+        sha256sum --check --strict SHA256SUMS
+        find . -maxdepth 1 \( -name '*.iso' -o -name '*.qcow2' \) -type f -printf '%s bytes %f\n'
+    - name: Clean up this run's network ISO handoff volume
+      if: ${{ always() }}
+      shell: bash
+      run: bash scripts/disk-handoff.sh cleanup
+    timeout-minutes: 105
+'on':
+  push:
+    branches:
+    - ci/phase4-bazzite-media-validation
+permissions:
+  contents: read
