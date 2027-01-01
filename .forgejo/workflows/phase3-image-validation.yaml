@@ -294,6 +294,10 @@ jobs:
       shell: bash
       run: |
         set -Eeuo pipefail
+        if command -v node >/dev/null && node -e 'process.exit(process.versions.node.split(".")[0] === "24" ? 0 : 1)'; then
+          node --version
+          exit 0
+        fi
         if command -v sudo >/dev/null; then
           SUDO=sudo
         elif [[ "$(id -u)" == 0 ]]; then
@@ -306,14 +310,17 @@ jobs:
         readonly node_version=v24.22.2
         readonly node_archive="node-${node_version}-linux-x64.tar.xz"
         readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+        node_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/phase3-node.XXXXXXXX")"
         curl --fail --location --silent --show-error \
-          --output "/tmp/${node_archive}" \
+          --output "${node_dir}/${node_archive}" \
           "https://nodejs.org/dist/${node_version}/${node_archive}"
-        printf '%s  %s\n' "${node_sha256}" "/tmp/${node_archive}" | \
+        printf '%s  %s\n' "${node_sha256}" "${node_dir}/${node_archive}" | \
           sha256sum --check --strict
-        ${SUDO} tar --extract --xz --file "/tmp/${node_archive}" \
-          --directory /usr/local --strip-components=1
-        node --version
+        tar --extract --xz --file "${node_dir}/${node_archive}" \
+          --directory "${node_dir}" --strip-components=1
+        rm -- "${node_dir}/${node_archive}"
+        "${node_dir}/bin/node" --version
+        printf '%s\n' "${node_dir}/bin" >> "${GITHUB_PATH}"
     - name: Retain image inspection diagnostics
       if: always() && steps.inspect.outcome != 'skipped'
       uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
