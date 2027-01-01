@@ -308,9 +308,9 @@ jobs:
           grep -Fq 'location = "ghcr.io/firebadnofire/bazzite-firebadnofire"' \
             "${inspection}/registries.conf"
           grep -A4 -F "[[registry]]" "${inspection}/registries.conf" | \
-            grep -Fqx 'location = "pubcode.archuser.org/universalblue/bazzite-firebadnofire"'
+            grep -Fx 'location = "pubcode.archuser.org/universalblue/bazzite-firebadnofire"' >/dev/null
           grep -A4 -F "[[registry.mirror]]" "${inspection}/registries.conf" | \
-            grep -Fqx 'location = "ghcr.io/firebadnofire/bazzite-firebadnofire"'
+            grep -Fx 'location = "ghcr.io/firebadnofire/bazzite-firebadnofire"' >/dev/null
           echo "Verified network-only installer payload and canonical/mirror configuration"
 
       - name: Report size and stage the ISO
