@@ -306,4 +306,6 @@ bash /ctx/fix-terra-mesa-keys.sh
 python3 /ctx/validate-repo-keys.py
 
 dnf5 clean all
+# SELinux tools can leave transient translation-service state in the image build root.
+rm -rf -- /run/setrans
 set +x
