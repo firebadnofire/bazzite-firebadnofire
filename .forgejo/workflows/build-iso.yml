@@ -594,14 +594,15 @@ jobs:
             --volume "${output_volume}:/output:ro" \
             --entrypoint /usr/bin/true "${BIB_IMAGE}" >/dev/null
           docker cp "${helper}:/output/." output/
-          [[ -s output/bootiso/install.iso ]] || {
+          [[ -f output/bootiso/install.iso && -s output/bootiso/install.iso && ! -L output/bootiso/install.iso ]] || {
             echo "error: bootc-image-builder did not produce output/bootiso/install.iso" >&2
             find output -maxdepth 3 -type f -print >&2
             exit 1
           }
           short_sha="${GITHUB_SHA:0:12}"
           digest_hex="${IMAGE_DIGEST#sha256:}"
-          install -m 0644 output/bootiso/install.iso \
+          chmod 0644 -- output/bootiso/install.iso
+          mv -T -- output/bootiso/install.iso \
             "release-input/bazzite-firebadnofire-${RELEASE_DATE}-${short_sha}-${digest_hex:0:12}.iso"
 
       - name: Stage installer ISO on the dedicated Docker daemon
