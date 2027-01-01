@@ -12,7 +12,7 @@ env:
 jobs:
   prepare:
     name: Verify current registry streams
-    runs-on: ubuntu-latest
+    runs-on: forgejo-dind-media
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       release_date: ${{ steps.image.outputs.release_date }}
@@ -37,6 +37,10 @@ jobs:
       shell: bash
       run: |
         set -Eeuo pipefail
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /var/lib/docker ]]
+        [[ "$(docker run --rm --network none --read-only   --mount "type=bind,src=$root,dst=/store,readonly,bind-recursive=disabled"   "$CI_GC_LOCK_IMAGE" cat /store/.forgejo-runner-dind-store)" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+
         available="$(df --output=avail -B1 / | tail -n1)"
         (( available >= 85899345920 )) || { echo "The runner requires 80 GiB available before media validation" >&2; exit 1; }
         docker info --format 'Runner daemon {{.ID}}'
@@ -114,7 +118,7 @@ jobs:
   netiso:
     name: Minimal network installer ISO (x86_64)
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -156,7 +160,12 @@ jobs:
         [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
     - name: Enforce the dedicated 60 GiB build floor
       shell: bash
-      run: bash scripts/ci-storage-preflight.sh 64424509440
+      run: |-
+        set -Eeuo pipefail
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /var/lib/docker ]]
+        [[ "$(docker run --rm --network none --read-only   --mount "type=bind,src=$root,dst=/store,readonly,bind-recursive=disabled"   "$CI_GC_LOCK_IMAGE" cat /store/.forgejo-runner-dind-store)" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+        bash scripts/ci-storage-preflight.sh 64424509440
     - name: Verify the shared privileged Docker runner
       shell: bash
       run: |
@@ -322,7 +331,7 @@ jobs:
     - prepare
     - netiso
     if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -375,7 +384,12 @@ jobs:
         [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
     - name: Enforce the dedicated 40 GiB publication floor
       shell: bash
-      run: bash scripts/ci-storage-preflight.sh 42949672960
+      run: |-
+        set -Eeuo pipefail
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /var/lib/docker ]]
+        [[ "$(docker run --rm --network none --read-only   --mount "type=bind,src=$root,dst=/store,readonly,bind-recursive=disabled"   "$CI_GC_LOCK_IMAGE" cat /store/.forgejo-runner-dind-store)" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+        bash scripts/ci-storage-preflight.sh 42949672960
     - name: Require the network ISO build and verify local handoff
       shell: bash
       env:

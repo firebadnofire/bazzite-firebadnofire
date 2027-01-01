@@ -1,0 +1,227 @@
+name: Phase four Bazzite cold and warm BuildKit storage
+'on':
+  push:
+    branches:
+    - ci/phase4-bazzite-media-validation
+permissions:
+  contents: read
+concurrency:
+  group: phase4-bazzite-cache
+  cancel-in-progress: false
+env:
+  IMAGE_REGISTRY: pubcode.archuser.org
+  REGISTRY_ORIGIN_HOST: mainsrv.archuser.org
+  IMAGE_PATH: universalblue/bazzite-firebadnofire
+  GHCR_REGISTRY: ghcr.io
+  GHCR_IMAGE_PATH: firebadnofire/bazzite-firebadnofire
+  BAZZITE_BASE_TAG: ghcr.io/ublue-os/bazzite-nvidia-open:stable
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  DOCKER_SMOKE_IMAGE: docker.io/library/hello-world:latest@sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e
+  MIN_RUNNER_FREE_BYTES: '64424509440'
+  MIN_PUBLISH_FREE_BYTES: '42949672960'
+jobs:
+  image:
+    name: Measure cold and warm builds on an isolated BuildKit worker
+    runs-on: forgejo-dind-media
+    steps:
+    - name: Bootstrap the bare Ubuntu runner
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if command -v sudo >/dev/null; then
+          SUDO=sudo
+        elif [[ "$(id -u)" == 0 ]]; then
+          SUDO=""
+        else
+          echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+          exit 1
+        fi
+        ${SUDO} apt-get update
+        ${SUDO} apt-get install -y --no-install-recommends \
+          ca-certificates \
+          curl \
+          docker-buildx \
+          docker.io \
+          git \
+          python3-toml \
+          python3-yaml \
+          ripgrep \
+          shellcheck \
+          skopeo
+    - name: Check out the exact triggering revision
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+        : "${GITHUB_REF:?Forgejo did not provide GITHUB_REF}"
+        : "${GITHUB_SHA:?Forgejo did not provide GITHUB_SHA}"
+        repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+        cd "${GITHUB_WORKSPACE}"
+        git init
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "${repository}"
+        else
+          git remote add origin "${repository}"
+        fi
+        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git checkout --detach "${GITHUB_SHA}"
+        [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+    - name: Verify runner capabilities
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        [[ "$(uname -m)" == "x86_64" ]] || {
+          echo "error: this workflow only supports an x86_64 runner" >&2
+          exit 1
+        }
+        command -v docker >/dev/null || {
+          echo "error: the Ubuntu job container does not have a Docker client" >&2
+          exit 1
+        }
+        docker --version
+        if [[ -n "${DOCKER_HOST:-}" ]]; then
+          echo "Docker endpoint: configured through DOCKER_HOST"
+        elif [[ -S /var/run/docker.sock ]]; then
+          stat --format='Docker socket: mode=%a uid=%u gid=%g' \
+            /var/run/docker.sock
+        else
+          echo "error: no DOCKER_HOST or Docker UNIX socket is available in the job container" >&2
+          exit 1
+        fi
+        if ! docker info >/dev/null; then
+          echo "error: the Docker client is installed, but this job container cannot access a Docker daemon" >&2
+          echo "error: configure an isolated DinD endpoint in Forgejo Runner; do not make the host socket world-writable" >&2
+          id >&2
+          if [[ -e /var/run/docker.sock ]]; then
+            stat --format='error: socket mode=%a uid=%u gid=%g' \
+              /var/run/docker.sock >&2
+          fi
+          exit 1
+        fi
+        docker buildx version
+        docker run --rm "${DOCKER_SMOKE_IMAGE}"
+
+        echo "Runner resource snapshot before the image build:"
+        df -hT /
+        df -ih /
+        free -h
+        if [[ -r /sys/fs/cgroup/memory.events ]]; then
+          echo "Job cgroup memory events:"
+          cat /sys/fs/cgroup/memory.events
+        fi
+        docker info --format \
+          'Docker daemon: ID={{.ID}} driver={{.Driver}} root={{.DockerRootDir}} containers={{.Containers}} images={{.Images}}'
+    - name: Verify migrated storage
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /var/lib/docker ]]
+        [[ "$(docker run --rm --network none --read-only   --mount "type=bind,src=$root,dst=/store,readonly,bind-recursive=disabled"   "$CI_GC_LOCK_IMAGE" cat /store/.forgejo-runner-dind-store)" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+    - name: Validate repository
+      shell: bash
+      run: bash scripts/validate-static.sh
+    - name: Acquire shared CI cleanup lease
+      shell: bash
+      run: bash scripts/ci-gc-lease.sh acquire
+    - name: Check the Docker build storage
+      shell: bash
+      run: bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"
+    - name: Resolve current Bazzite stable base
+      id: base
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        anonymous_config="$(mktemp -d)"
+        trap 'rm -rf -- "${anonymous_config}"' EXIT
+        manifest_json="$(DOCKER_CONFIG="${anonymous_config}" docker buildx imagetools inspect \
+          "${BAZZITE_BASE_TAG}" --format '{{json .Manifest}}')"
+        digest="$(python3 -c \
+          'import json, sys; print(json.load(sys.stdin)["digest"])' \
+          <<<"${manifest_json}")"
+        [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+          echo "error: upstream stable returned an invalid amd64 digest: ${digest}" >&2
+          exit 1
+        }
+        base_image="${BAZZITE_BASE_TAG}@${digest}"
+        DOCKER_CONFIG="${anonymous_config}" docker buildx imagetools inspect \
+          "${base_image}" >/dev/null
+        printf 'digest=%s\nimage=%s\n' "${digest}" "${base_image}" >> "${GITHUB_OUTPUT}"
+        printf 'BAZZITE_BASE_DIGEST=%s\nBAZZITE_BASE_IMAGE=%s\n' \
+          "${digest}" "${base_image}" >> "${GITHUB_ENV}"
+        echo "Resolved current upstream stable base: ${base_image}"
+    - name: Measure cold and warm cache
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        scope="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+        [[ "$scope" =~ ^[0-9]+-[0-9]+$ ]]
+        builder="phase4-bazzite-${scope}"
+        builder_created=0
+        sampler=""
+        phase="startup"
+        build_time="$(date -u +%FT%TZ)"
+        config="$(mktemp -d)"
+
+        sample() {
+            printf 'PHASE4_STORAGE,%s,%s,%s\n' "$1" "$(date -u +%FT%TZ)" "$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')"
+        }
+        finish_sampler() {
+            if [[ -n "$sampler" ]]; then
+                kill "$sampler" 2>/dev/null || :
+                wait "$sampler" 2>/dev/null || :
+                sampler=""
+            fi
+        }
+        remove_image() {
+            local tag="$1" label
+            if label="$(docker image inspect "$tag" --format '{{index .Config.Labels "phase4.validation.run"}}' 2>/dev/null)"; then
+                [[ "$label" == "$scope" ]]
+                docker image rm --no-prune "$tag"
+            fi
+        }
+        cleanup() {
+            status=$?
+            trap - EXIT
+            finish_sampler
+            remove_image "localhost/bazzite-firebadnofire:phase4-${scope}-cold" || status=1
+            remove_image "localhost/bazzite-firebadnofire:phase4-${scope}-warm" || status=1
+            if (( builder_created )); then docker buildx rm "$builder" || status=1; fi
+            rm -rf -- "$config"
+            sample cleanup
+            exit "$status"
+        }
+        trap cleanup EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        bash scripts/ci-storage-preflight.sh 85899345920
+        export BUILDX_CONFIG="$config/buildx"
+        mkdir -p "$BUILDX_CONFIG"
+        sample initial
+        docker buildx create --name "$builder" --driver docker-container \
+            --driver-opt image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+        builder_created=1
+        docker buildx inspect "$builder" --bootstrap
+        docker buildx du --builder "$builder"
+        for phase in cold warm; do
+            bash scripts/ci-storage-preflight.sh 85899345920
+            tag="localhost/bazzite-firebadnofire:phase4-${scope}-${phase}"
+            sample "$phase-start"
+            (while :; do sample "$phase"; sleep 5; done) &
+            sampler=$!
+            docker buildx build --builder "$builder" --load --pull --no-cache-filter image --progress plain \
+              --platform linux/amd64 --build-arg "BAZZITE_BASE=${BAZZITE_BASE_IMAGE}" \
+              --build-arg "IMAGE_BUILD_DATE=${build_time}" --label "phase4.validation.run=${scope}" \
+              --tag "$tag" --file Containerfile .
+            finish_sampler
+            sample "$phase-loaded"
+            docker image inspect "$tag" --format 'Local manifest {{.Id}} size={{.Size}}'
+            docker buildx du --builder "$builder" | tail -4
+            remove_image "$tag"
+            sample "$phase-after-image-cleanup"
+        done
+    - name: Release shared CI cleanup lease
+      if: always()
+      shell: bash
+      run: bash scripts/ci-gc-lease.sh release
+    timeout-minutes: 100
