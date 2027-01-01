@@ -1,6 +1,6 @@
 name: Phase four Bazzite disk validation
 concurrency:
-  group: phase4-bazzite-fedora45-disk
+  group: phase4-bazzite-disk-stable-target
   cancel-in-progress: false
 env:
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
@@ -294,6 +294,10 @@ jobs:
         [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
         source_image="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
         build_source_image="localhost/bazzite-firebadnofire-build-source:cached"
+        # The disk builder records its input reference for future guest updates.
+        if [[ "${ARTIFACT_TYPE}" == qcow2 ]]; then
+          build_source_image="${IMAGE_REPOSITORY}:stable"
+        fi
         output_volume="bib-output-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
         storage_volume="bib-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
         container="bib-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARTIFACT_TYPE}"
@@ -725,6 +729,6 @@ jobs:
 'on':
   push:
     branches:
-    - ci/phase4-bazzite-fedora45-media
+    - ci/phase4-bazzite-disk-stable-target
 permissions:
   contents: read
