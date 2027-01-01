@@ -546,7 +546,7 @@ for required in (
     "flock --shared 9",
     '"${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro"',
     'build_source_image="localhost/bazzite-firebadnofire-build-source:cached"',
-    'cp -a --reflink=always',
+    'cp -a --reflink=auto',
     'disk_config/ci-writable-storage.conf',
     'podman tag "${SOURCE_IMAGE}" "${BUILD_SOURCE_IMAGE}"',
     'podman images --filter readonly=false',
@@ -616,7 +616,7 @@ for required in (
     "output/bootiso/install.iso",
     "HANDOFF_FORMATS: iso",
     'build_source_image="localhost/bazzite-firebadnofire-build-source:cached"',
-    'cp -a --reflink=always',
+    'cp -a --reflink=auto',
     'disk_config/ci-writable-storage.conf',
     'podman tag "${SOURCE_IMAGE}" "${BUILD_SOURCE_IMAGE}"',
     'podman images --filter readonly=false',
@@ -662,7 +662,13 @@ for workflow_name, workflow_text in (
         raise ValueError(
             f"{workflow_name}: builder and diagnostics must receive the local source name"
         )
-    if workflow_text.count('cp -a --reflink=always') != 1:
+    promotion = workflow_text.index('cp -a --reflink=auto')
+    reserve = workflow_text.index('if (( available - cache_bytes < 64424509440 )); then')
+    if reserve >= promotion:
+        raise ValueError(f"{workflow_name}: reserve 60 GiB before copying the source image")
+    if '--env CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf' not in workflow_text:
+        raise ValueError(f"{workflow_name}: the pinned builder must use the run storage configuration")
+    if workflow_text.count('cp -a --reflink=auto') != 1:
         raise ValueError(f"{workflow_name}: source promotion must occur exactly once")
     if workflow_text.count(
         'podman tag "${SOURCE_IMAGE}" "${BUILD_SOURCE_IMAGE}"'
