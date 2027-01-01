@@ -201,10 +201,10 @@ jobs:
         if [[ -n "${DOCKER_TLS_VERIFY:-}" ]]; then
             export DOCKER_CONFIG="$config/docker"
             mkdir -p "$DOCKER_CONFIG"
-            docker context create "$builder" --docker \
+            docker context create "${builder}-endpoint" --docker \
               "host=${DOCKER_HOST:?},ca=${DOCKER_CERT_PATH:?}/ca.pem,cert=${DOCKER_CERT_PATH}/cert.pem,key=${DOCKER_CERT_PATH}/key.pem"
             unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
-            export DOCKER_CONTEXT="$builder"
+            export DOCKER_CONTEXT="${builder}-endpoint"
             [[ "$(docker info --format '{{.ID}}')" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
         fi
         docker buildx create --name "$builder" --driver docker-container \
