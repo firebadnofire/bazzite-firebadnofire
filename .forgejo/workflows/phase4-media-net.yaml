@@ -1,6 +1,6 @@
 name: Phase four Bazzite net validation
 concurrency:
-  group: phase4-bazzite-guarded-net
+  group: phase4-bazzite-network-retry
   cancel-in-progress: false
 env:
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
@@ -442,6 +442,6 @@ jobs:
 'on':
   push:
     branches:
-    - ci/phase4-bazzite-media-guarded
+    - ci/phase4-bazzite-network-guarded
 permissions:
   contents: read
