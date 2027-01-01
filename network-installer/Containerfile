@@ -1,4 +1,4 @@
-FROM quay.io/fedora/fedora-bootc:45@sha256:9f71877d287e784a7e018f4fca0071bebf493bddb52bf58eeead353c88af256b
+FROM quay.io/fedora/fedora-bootc:45@sha256:cc014fc68bcd8d171eaf289df9c2739eed90b13647d27df1f902d3ae833e8420
 
 # Keep the boot environment focused on installation. The workstation image is
 # deliberately not an input to this build and is pulled only after ISO boot.

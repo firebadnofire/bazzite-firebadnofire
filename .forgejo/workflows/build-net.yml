@@ -218,6 +218,7 @@ jobs:
           docker volume create "${ci_labels[@]}" "${output_volume}" >/dev/null
           docker volume create "${ci_labels[@]}" "${storage_volume}" >/dev/null
           docker create --name "${container}" "${ci_labels[@]}" \
+            --env CONTAINERS_CONF_OVERRIDE=/etc/containers/ci-nested-containers.conf \
             --privileged \
             --network host \
             --security-opt label=type:unconfined_t \
@@ -238,6 +239,8 @@ jobs:
                 bootc-generic-iso
             ' >/dev/null
           docker cp "${build_context}/." "${container}:/workspace"
+          docker cp disk_config/ci-nested-containers.conf \
+            "${container}:/etc/containers/ci-nested-containers.conf"
           docker start --attach "${container}"
 
           rm -rf output/netiso

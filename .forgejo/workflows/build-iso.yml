@@ -451,6 +451,7 @@ jobs:
           docker rm "${storage_helper}" >/dev/null
 
           docker create --name "${container}" "${ci_labels[@]}" \
+            --env CONTAINERS_CONF_OVERRIDE=/etc/containers/ci-nested-containers.conf \
             --privileged \
             --network host \
             --security-opt label=type:unconfined_t \
@@ -573,6 +574,8 @@ jobs:
             "${container}:/etc/containers/storage.conf"
           docker cp disk_config/ci-writable-storage.conf \
             "${container}:/etc/containers/writable-storage.conf"
+          docker cp disk_config/ci-nested-containers.conf \
+            "${container}:/etc/containers/ci-nested-containers.conf"
           docker cp disk_config/iso.toml "${container}:/config.toml"
           docker start --attach "${container}"
 
