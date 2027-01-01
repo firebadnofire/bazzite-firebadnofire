@@ -9,6 +9,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  MIN_RUNNER_FREE_BYTES: "64424509440"
+  MIN_PUBLISH_FREE_BYTES: "42949672960"
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
   IMAGE_MIRROR: ghcr.io/firebadnofire/bazzite-firebadnofire
   IMAGE_BUILDER_IMAGE: ghcr.io/osbuild/image-builder-cli:latest@sha256:8e60767c0d4af3ec8bb854e531005c5d333418b7944ca44fc9a72b99abe65d33
@@ -18,7 +21,7 @@ env:
 jobs:
   prepare:
     name: Verify current registry streams
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       release_date: ${{ steps.image.outputs.release_date }}
@@ -116,7 +119,7 @@ jobs:
   netiso:
     name: Minimal network installer ISO (x86_64)
     needs: prepare
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -155,7 +158,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -171,6 +174,10 @@ jobs:
           }
           docker run --rm --privileged "${IMAGE_BUILDER_IMAGE}" version
           bash scripts/disk-handoff.sh check
+
+      - name: Require Docker storage before building
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"
 
       - name: Build the network-only installer ISO
         shell: bash
@@ -328,7 +335,7 @@ jobs:
     name: Sign and publish network installer release
     needs: [prepare, netiso]
     if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -378,7 +385,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -393,6 +400,10 @@ jobs:
             exit 1
           }
           bash scripts/disk-handoff.sh collect
+
+      - name: Require Docker storage for release handoff
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Assemble and checksum the network ISO release
         id: metadata
@@ -503,6 +514,10 @@ jobs:
           [[ "${total_bytes}" -gt 0 ]]
           printf 'Total upload size: %s bytes (%s)\n' \
             "${total_bytes}" "$(numfmt --to=iec-i --suffix=B "${total_bytes}")"
+
+      - name: Recheck Docker storage before publication
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Publish the Forgejo network ISO release
         uses: https://code.forgejo.org/actions/forgejo-release@98265452477dafb3f0f27ba9c462c90b18cb44fd # v2.13.4

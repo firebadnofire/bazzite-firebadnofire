@@ -9,6 +9,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  MIN_RUNNER_FREE_BYTES: "64424509440"
+  MIN_PUBLISH_FREE_BYTES: "42949672960"
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
   IMAGE_MIRROR: ghcr.io/firebadnofire/bazzite-firebadnofire
   BIB_IMAGE: quay.io/centos-bootc/bootc-image-builder:latest@sha256:0c956023e79895db8bee8f7a973b6db5bae6d98d5f69db194135ca1649e51cd5
@@ -19,7 +22,7 @@ env:
 jobs:
   prepare:
     name: Resolve stable image digest and warm cache
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       image_repository: ${{ steps.image.outputs.repository }}
@@ -216,7 +219,7 @@ jobs:
   iso:
     name: Installer ISO (x86_64)
     needs: prepare
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
 
     steps:
       - name: Bootstrap the bare Ubuntu runner
@@ -267,7 +270,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -319,6 +322,10 @@ jobs:
           HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
           HANDOFF_FORMATS: iso
         run: bash scripts/disk-handoff.sh check
+
+      - name: Require Docker storage before building
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"
 
       - name: Build installer ISO
         shell: bash
@@ -607,7 +614,7 @@ jobs:
     name: Sign and publish installer ISO release
     needs: [prepare, iso]
     if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
@@ -657,7 +664,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -672,6 +679,10 @@ jobs:
             exit 1
           }
           bash scripts/disk-handoff.sh collect
+
+      - name: Require Docker storage for release handoff
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Assemble and checksum the ISO release
         id: metadata
@@ -799,6 +810,10 @@ jobs:
           printf 'Total upload size: %s bytes (%s)\n' \
             "${total_bytes}" \
             "$(numfmt --to=iec-i --suffix=B "${total_bytes}")"
+
+      - name: Recheck Docker storage before publication
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Publish the Forgejo ISO release
         uses: https://code.forgejo.org/actions/forgejo-release@98265452477dafb3f0f27ba9c462c90b18cb44fd # v2.13.4

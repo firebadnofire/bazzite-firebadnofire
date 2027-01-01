@@ -29,7 +29,7 @@ env:
 jobs:
   image:
     name: x86_64 image
-    runs-on: ubuntu-latest
+    runs-on: forgejo-dind-media
 
     steps:
       - name: Bootstrap the bare Ubuntu runner
@@ -72,7 +72,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 

@@ -376,7 +376,8 @@ for path in sorted(Path(".forgejo/workflows").glob("*.yml")):
         raise ValueError(f"{path}: workflow has no jobs")
     for job_name, job in jobs.items():
         expected_runner = (
-            "ubuntu-latest" if path.name in ("build.yml", "test-registry-transport.yml")
+            "forgejo-dind-media" if path.name in ("build.yml", "build-disk.yml", "build-iso.yml", "build-net.yml")
+            else "ubuntu-latest" if path.name == "test-registry-transport.yml"
             else "ubuntu-22.04"
         )
         if job.get("runs-on") != expected_runner:

@@ -9,6 +9,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  MIN_RUNNER_FREE_BYTES: "64424509440"
+  MIN_PUBLISH_FREE_BYTES: "42949672960"
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
   BIB_IMAGE: quay.io/centos-bootc/bootc-image-builder:latest@sha256:0c956023e79895db8bee8f7a973b6db5bae6d98d5f69db194135ca1649e51cd5
   BIB_CACHE_VOLUME: bazzite-firebadnofire-bib-image-cache-v1
@@ -18,7 +21,7 @@ env:
 jobs:
   prepare:
     name: Resolve stable image digest
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       daemon_id: ${{ steps.image.outputs.daemon_id }}
@@ -171,7 +174,7 @@ jobs:
   disk:
     name: ${{ matrix.artifact }} (x86_64)
     needs: prepare
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +239,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -287,6 +290,10 @@ jobs:
           IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
           HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
         run: bash scripts/disk-handoff.sh check
+
+      - name: Require Docker storage before building
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"
 
       - name: Build ${{ matrix.artifact }}
         shell: bash
@@ -593,7 +600,7 @@ jobs:
     needs: [prepare, disk]
     # Still run cleanup after a failed matrix build; publication is gated below.
     if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-22.04
+    runs-on: forgejo-dind-media
     env:
       IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       HANDOFF_DAEMON_ID: ${{ needs.prepare.outputs.daemon_id }}
@@ -648,7 +655,7 @@ jobs:
           else
             git remote add origin "${repository}"
           fi
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach "${GITHUB_SHA}"
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
 
@@ -663,6 +670,10 @@ jobs:
             exit 1
           }
           bash scripts/disk-handoff.sh collect
+
+      - name: Require Docker storage for release handoff
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Assemble and checksum the release
         id: metadata
@@ -789,6 +800,10 @@ jobs:
 
               cosign verify --key cosign.pub ${IMAGE_REPOSITORY}@${IMAGE_DIGEST}
           EOF
+
+      - name: Recheck Docker storage before publication
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_PUBLISH_FREE_BYTES"
 
       - name: Publish the Forgejo release
         uses: https://code.forgejo.org/actions/forgejo-release@98265452477dafb3f0f27ba9c462c90b18cb44fd # v2.13.4
