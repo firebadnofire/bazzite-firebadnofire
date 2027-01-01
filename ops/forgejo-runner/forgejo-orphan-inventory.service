@@ -1,0 +1,17 @@
+[Unit]
+Description=Inventory Forgejo runner orphans and warn on low DinD storage
+After=network-online.target docker.service forgejo-runner-dind-guarded.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/forgejo-orphan-inventory/janitor-schedule.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=240
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=forgejo-orphan-inventory

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically inventory Forgejo runner orphans
+
+[Timer]
+OnCalendar=*-*-* *:00,30:00
+RandomizedDelaySec=3m
+Persistent=true
+Unit=forgejo-orphan-inventory.service
+
+[Install]
+WantedBy=timers.target

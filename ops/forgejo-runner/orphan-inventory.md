@@ -28,3 +28,16 @@ entries from the absence of an attached container.
 
 Run the isolated validation with
 `python3 ops/forgejo-runner/tests/test-orphan-inventory.py`.
+
+The dedicated runner installs `orphan-inventory.py` and `janitor-schedule.py`
+in `/usr/local/libexec/forgejo-orphan-inventory/`. The service and timer run
+an inventory every 30 minutes with a randomized delay of up to three minutes.
+The service emits JSON to journald and warnings when the active Docker mount
+differs from the guarded store or the dedicated filesystem has less than 80 GiB
+available. Operational logs are available through
+`journalctl -u forgejo-orphan-inventory.service`.
+
+Scheduled discovery checks a bounded batch of previously terminated job
+containers and local Bazzite CI image tags. The auditor rechecks each match
+against Forgejo. The scheduled service reports an unverifiable task or a busy
+daemon as held. Keep the legacy apply-mode timer disabled.
