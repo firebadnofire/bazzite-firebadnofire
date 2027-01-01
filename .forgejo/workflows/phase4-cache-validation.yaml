@@ -2,7 +2,7 @@ name: Phase four Bazzite cold and warm BuildKit storage
 'on':
   push:
     branches:
-    - ci/phase4-bazzite-media-validation
+    - ci/phase4-buildkit-benchmark
 permissions:
   contents: read
 concurrency:
@@ -198,6 +198,15 @@ jobs:
         export BUILDX_CONFIG="$config/buildx"
         mkdir -p "$BUILDX_CONFIG"
         sample initial
+        if [[ -n "${DOCKER_TLS_VERIFY:-}" ]]; then
+            export DOCKER_CONFIG="$config/docker"
+            mkdir -p "$DOCKER_CONFIG"
+            docker context create "$builder" --docker \
+              "host=${DOCKER_HOST:?},ca=${DOCKER_CERT_PATH:?}/ca.pem,cert=${DOCKER_CERT_PATH}/cert.pem,key=${DOCKER_CERT_PATH}/key.pem"
+            unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+            export DOCKER_CONTEXT="$builder"
+            [[ "$(docker info --format '{{.ID}}')" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+        fi
         docker buildx create --name "$builder" --driver docker-container \
             --driver-opt image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
         builder_created=1

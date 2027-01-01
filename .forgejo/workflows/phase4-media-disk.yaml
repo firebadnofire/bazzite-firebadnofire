@@ -336,6 +336,7 @@ jobs:
             --env "SOURCE_IMAGE=${source_image}" \
             --env "BUILD_SOURCE_IMAGE=${build_source_image}" \
             --volume "${storage_volume}:/var/lib/containers/storage" \
+            --env CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf \
             --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
             --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
             --entrypoint /usr/bin/bash \
@@ -403,6 +404,7 @@ jobs:
           --security-opt label=type:unconfined_t \
           --env "SOURCE_IMAGE=${source_image}" \
           --volume "${storage_volume}:/var/lib/containers/storage" \
+          --env CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf \
           --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
           --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
           --entrypoint /usr/bin/bash \
@@ -433,6 +435,7 @@ jobs:
           --env "SOURCE_IMAGE=${source_image}" \
           --volume "${output_volume}:/output" \
           --volume "${storage_volume}:/var/lib/containers/storage" \
+          --env CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf \
           --volume "${BIB_CACHE_VOLUME}:/var/cache/bib-image-store:ro" \
           --volume "${BIB_CACHE_LOCK_VOLUME}:/var/cache/bib-cache-lock" \
           --entrypoint /usr/bin/bash \
@@ -483,17 +486,24 @@ jobs:
                 exit 1
               }
 
-              # Reflink only immutable containers/storage image data. Podman
+              # Copy only immutable containers/storage image data. Podman
               # may already have initialized these directories and its libpod
               # database; zero writable images makes merging image data safe.
-              echo "Promoting cached image data into the writable store with reflinks"
+              cache_bytes="$(du -sB1 /var/cache/bib-image-store | awk "{print \$1}")"
+              available="$(df -PB1 /var/lib/containers/storage | awk "NR == 2 {print \$4}")"
+              [[ "${cache_bytes}" =~ ^[0-9]+$ && "${available}" =~ ^[0-9]+$ ]]
+              if (( available - cache_bytes < 64424509440 )); then
+                echo "error: source promotion would leave less than 60 GiB on the Docker filesystem" >&2
+                exit 1
+              fi
+              echo "Promoting cached image data into the writable store, using reflinks when available"
               for image_store_path in overlay overlay-images overlay-layers; do
                 [[ -d "/var/cache/bib-image-store/${image_store_path}" ]] || {
                   echo "error: cached image store is missing ${image_store_path}" >&2
                   exit 1
                 }
                 install -d "/var/lib/containers/storage/${image_store_path}"
-                cp -a --reflink=always \
+                cp -a --reflink=auto \
                   "/var/cache/bib-image-store/${image_store_path}/." \
                   "/var/lib/containers/storage/${image_store_path}/"
               done
