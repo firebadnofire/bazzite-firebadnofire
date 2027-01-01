@@ -1,6 +1,6 @@
 name: Phase four Bazzite iso validation
 concurrency:
-  group: phase4-bazzite-iso
+  group: phase4-bazzite-guarded-iso
   cancel-in-progress: false
 env:
   IMAGE_REPOSITORY: pubcode.archuser.org/universalblue/bazzite-firebadnofire
@@ -254,7 +254,7 @@ jobs:
         else
           git remote add origin "${repository}"
         fi
-        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
         git checkout --detach "${GITHUB_SHA}"
         [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
     - name: Enforce the dedicated 60 GiB build floor
@@ -443,6 +443,7 @@ jobs:
         docker rm "${storage_helper}" >/dev/null
 
         docker create --name "${container}" "${ci_labels[@]}" \
+          --env CONTAINERS_CONF_OVERRIDE=/etc/containers/ci-nested-containers.conf \
           --privileged \
           --network host \
           --security-opt label=type:unconfined_t \
@@ -565,6 +566,8 @@ jobs:
           "${container}:/etc/containers/storage.conf"
         docker cp disk_config/ci-writable-storage.conf \
           "${container}:/etc/containers/writable-storage.conf"
+        docker cp disk_config/ci-nested-containers.conf \
+          "${container}:/etc/containers/ci-nested-containers.conf"
         docker cp disk_config/iso.toml "${container}:/config.toml"
         docker start --attach "${container}"
 
@@ -645,7 +648,7 @@ jobs:
         else
           git remote add origin "${repository}"
         fi
-        git fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+        git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
         git checkout --detach "${GITHUB_SHA}"
         [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
     - name: Enforce the dedicated 40 GiB publication floor
@@ -718,6 +721,6 @@ jobs:
 'on':
   push:
     branches:
-    - ci/phase4-bazzite-media-validation
+    - ci/phase4-bazzite-media-guarded
 permissions:
   contents: read
