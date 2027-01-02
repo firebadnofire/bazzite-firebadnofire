@@ -1,0 +1,382 @@
+name: Build and inspect the current Bazzite image without a release
+on:
+  push:
+    branches: [ci/phase4-final-image]
+permissions:
+  contents: read
+
+concurrency:
+  group: phase4-final-image
+  cancel-in-progress: false
+
+env:
+  IMAGE_REGISTRY: pubcode.archuser.org
+  REGISTRY_ORIGIN_HOST: mainsrv.archuser.org
+  IMAGE_PATH: universalblue/bazzite-firebadnofire
+  GHCR_REGISTRY: ghcr.io
+  GHCR_IMAGE_PATH: firebadnofire/bazzite-firebadnofire
+  BAZZITE_BASE_TAG: ghcr.io/ublue-os/bazzite-nvidia-open:stable
+  CI_GC_LOCK_IMAGE: docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  DOCKER_SMOKE_IMAGE: docker.io/library/hello-world:latest@sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e
+  MIN_RUNNER_FREE_BYTES: "64424509440"
+  MIN_PUBLISH_FREE_BYTES: "42949672960"
+
+jobs:
+  image:
+    name: x86_64 image
+    runs-on: forgejo-dind-media
+
+    steps:
+      - name: Bootstrap the bare Ubuntu runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if command -v sudo >/dev/null; then
+            SUDO=sudo
+          elif [[ "$(id -u)" == 0 ]]; then
+            SUDO=""
+          else
+            echo "error: the bare Ubuntu job needs sudo or a root user" >&2
+            exit 1
+          fi
+          ${SUDO} apt-get update
+          ${SUDO} apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            docker-buildx \
+            docker.io \
+            git \
+            python3-toml \
+            python3-yaml \
+            ripgrep \
+            shellcheck \
+            skopeo
+
+      - name: Check out the exact triggering revision
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          : "${GITHUB_WORKSPACE:?Forgejo did not provide GITHUB_WORKSPACE}"
+          : "${GITHUB_REF:?Forgejo did not provide GITHUB_REF}"
+          : "${GITHUB_SHA:?Forgejo did not provide GITHUB_SHA}"
+          repository="${GITHUB_SERVER_URL:-https://pubcode.archuser.org}/${GITHUB_REPOSITORY:-universalblue/bazzite-firebadnofire}.git"
+          cd "${GITHUB_WORKSPACE}"
+          git init
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${repository}"
+          else
+            git remote add origin "${repository}"
+          fi
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach "${GITHUB_SHA}"
+          [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+
+      - name: Verify runner capabilities
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(uname -m)" == "x86_64" ]] || {
+            echo "error: this workflow only supports an x86_64 runner" >&2
+            exit 1
+          }
+          command -v docker >/dev/null || {
+            echo "error: the Ubuntu job container does not have a Docker client" >&2
+            exit 1
+          }
+          docker --version
+          if [[ -n "${DOCKER_HOST:-}" ]]; then
+            echo "Docker endpoint: configured through DOCKER_HOST"
+          elif [[ -S /var/run/docker.sock ]]; then
+            stat --format='Docker socket: mode=%a uid=%u gid=%g' \
+              /var/run/docker.sock
+          else
+            echo "error: no DOCKER_HOST or Docker UNIX socket is available in the job container" >&2
+            exit 1
+          fi
+          if ! docker info >/dev/null; then
+            echo "error: the Docker client is installed, but this job container cannot access a Docker daemon" >&2
+            echo "error: configure an isolated DinD endpoint in Forgejo Runner; do not make the host socket world-writable" >&2
+            id >&2
+            if [[ -e /var/run/docker.sock ]]; then
+              stat --format='error: socket mode=%a uid=%u gid=%g' \
+                /var/run/docker.sock >&2
+            fi
+            exit 1
+          fi
+          docker buildx version
+          docker run --rm "${DOCKER_SMOKE_IMAGE}"
+
+          echo "Runner resource snapshot before the image build:"
+          df -hT /
+          df -ih /
+          free -h
+          if [[ -r /sys/fs/cgroup/memory.events ]]; then
+            echo "Job cgroup memory events:"
+            cat /sys/fs/cgroup/memory.events
+          fi
+          docker info --format \
+            'Docker daemon: ID={{.ID}} driver={{.Driver}} root={{.DockerRootDir}} containers={{.Containers}} images={{.Images}}'
+
+      - name: Confirm guarded storage before the full build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          root="$(docker info --format '{{.DockerRootDir}}')"
+          [[ "$root" == /var/lib/docker ]]
+          [[ "$(docker run --rm --network none --read-only --mount "type=bind,src=$root,dst=/store,readonly,bind-recursive=disabled" "$CI_GC_LOCK_IMAGE" cat /store/.forgejo-runner-dind-store)" == 73e62090-7fdb-401a-aa7a-f44135c201db ]]
+          bash scripts/ci-storage-preflight.sh 85899345920
+
+      - name: Validate repository
+        shell: bash
+        run: bash scripts/validate-static.sh
+
+      - name: Acquire shared CI cleanup lease
+        shell: bash
+        run: bash scripts/ci-gc-lease.sh acquire
+
+      - name: Check the Docker build storage
+        shell: bash
+        run: bash scripts/ci-storage-preflight.sh "$MIN_RUNNER_FREE_BYTES"
+
+      - name: Resolve current Bazzite stable base
+        id: base
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          anonymous_config="$(mktemp -d)"
+          trap 'rm -rf -- "${anonymous_config}"' EXIT
+          manifest_json="$(DOCKER_CONFIG="${anonymous_config}" docker buildx imagetools inspect \
+            "${BAZZITE_BASE_TAG}" --format '{{json .Manifest}}')"
+          digest="$(python3 -c \
+            'import json, sys; print(json.load(sys.stdin)["digest"])' \
+            <<<"${manifest_json}")"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "error: upstream stable returned an invalid amd64 digest: ${digest}" >&2
+            exit 1
+          }
+          base_image="${BAZZITE_BASE_TAG}@${digest}"
+          DOCKER_CONFIG="${anonymous_config}" docker buildx imagetools inspect \
+            "${base_image}" >/dev/null
+          printf 'digest=%s\nimage=%s\n' "${digest}" "${base_image}" >> "${GITHUB_OUTPUT}"
+          printf 'BAZZITE_BASE_DIGEST=%s\nBAZZITE_BASE_IMAGE=%s\n' \
+            "${digest}" "${base_image}" >> "${GITHUB_ENV}"
+          echo "Resolved current upstream stable base: ${base_image}"
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          source bazzite-firebadnofire.env
+          short_sha="${GITHUB_SHA:0:12}"
+          created="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
+          image_build_date="${created}"
+          run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+          local_image="localhost/${IMAGE_NAME}:ci-${GITHUB_RUN_ID}-${run_attempt}"
+
+          printf 'LOCAL_IMAGE=%s\n' "${local_image}" >> "${GITHUB_ENV}"
+
+          docker buildx build --builder default --load \
+            --label io.firebadnofire.ci.project=bazzite-firebadnofire \
+            --label io.firebadnofire.ci.role=ephemeral \
+            --label "io.firebadnofire.ci.created=$(date +%s)" \
+            --pull \
+            --no-cache-filter image \
+            --platform linux/amd64 \
+            --build-arg "BAZZITE_BASE=${BAZZITE_BASE_IMAGE}" \
+            --build-arg "IMAGE_BUILD_DATE=${image_build_date}" \
+            --label "org.opencontainers.image.base.digest=${BAZZITE_BASE_DIGEST}" \
+            --label "org.opencontainers.image.base.name=${BAZZITE_BASE_TAG}" \
+            --label "org.opencontainers.image.created=${created}" \
+            --label "org.opencontainers.image.description=${IMAGE_DESC}" \
+            --label "org.opencontainers.image.documentation=${REPO_URL}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${REPO_URL}" \
+            --label "org.opencontainers.image.title=${IMAGE_NAME}" \
+            --label "org.opencontainers.image.url=${REPO_URL}" \
+            --label "org.opencontainers.image.vendor=${REPO_ORGANIZATION}" \
+            --label "org.opencontainers.image.version=${DEFAULT_TAG}.${short_sha}" \
+            --tag "${local_image}" \
+            --file Containerfile \
+            .
+          echo "IMAGE_BUILD_DATE=${image_build_date}" >> "${GITHUB_ENV}"
+
+      - name: Inspect image contract
+        id: inspect
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p output/image-inspection
+          {
+            printf 'base_tag=%s\nbase_digest=%s\nbase_image=%s\n' \
+              "${BAZZITE_BASE_TAG}" "${BAZZITE_BASE_DIGEST}" "${BAZZITE_BASE_IMAGE}"
+            docker image inspect "${LOCAL_IMAGE}" --format '{{json .Config.Labels}}'
+            echo
+            echo 'Docker storage before inspection:'
+            docker system df
+            echo 'BuildKit cache before inspection:'
+            docker buildx du || true
+          } > output/image-inspection/build-report.txt
+          docker run --rm --env "IMAGE_BUILD_DATE=${IMAGE_BUILD_DATE}" --entrypoint /usr/bin/bash "${LOCAL_IMAGE}" -c '
+            set -Eeuo pipefail
+            bootc container lint --fatal-warnings
+            rpm -q dolphin foot hyprland hyprland-guiutils hypridle hyprlock hyprpolkitagent \
+              xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland \
+              xdg-user-dirs libvirt-daemon-kvm qemu-kvm \
+              virt-manager plasma-login-manager bootc
+            /usr/libexec/bazzite-firebadnofire-include-packages verify \
+              /usr/share/bazzite-firebadnofire/include.txt
+            test -s /etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf
+            grep -Fqx "prefix = \"pubcode.archuser.org/universalblue/bazzite-firebadnofire\"" /etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf
+            grep -Fqx "location = \"ghcr.io/firebadnofire/bazzite-firebadnofire\"" /etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf
+            grep -A4 -F "[[registry]]" /etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf | \
+              grep -Fqx "location = \"pubcode.archuser.org/universalblue/bazzite-firebadnofire\""
+            grep -A4 -F "[[registry.mirror]]" /etc/containers/registries.conf.d/20-bazzite-firebadnofire-mirror.conf | \
+              grep -Fqx "location = \"ghcr.io/firebadnofire/bazzite-firebadnofire\""
+            /usr/libexec/bazzite-firebadnofire-verify-hyprland \
+              /usr/share/bazzite-firebadnofire/hyprland.lua
+            test -x /usr/bin/looking-glass-client
+            test -x /usr/bin/vfio-host-recover
+            test -x /usr/bin/vfio-host-check
+            /usr/libexec/bazzite-firebadnofire-vfio-run check-deployment
+            test "$(systemctl is-enabled bazzite-firebadnofire-vfio-reconcile.timer)" = enabled
+            test -s /usr/share/licenses/bazzite-firebadnofire-vfio/COPYING
+            test -x /usr/libexec/xdg-desktop-portal-hyprland
+            test -x /usr/libexec/xdg-desktop-portal-gtk
+            test -x /usr/libexec/xdg-desktop-portal
+            test -x /usr/libexec/hyprpolkitagent
+            test -x /usr/bin/foot
+            test -x /usr/bin/start-hyprland
+            test -x /usr/bin/hyprland-dialog
+            test -x /usr/libexec/bazzite-firebadnofire-start-hyprland
+            test -x /usr/libexec/bazzite-firebadnofire-screenshot
+            test -x /usr/bin/xdg-user-dirs-update
+            test -x /usr/bin/dolphin
+            test -L /etc/os-release
+            test "$(readlink /etc/os-release)" = ../usr/lib/os-release
+            grep -Fqx "NAME=\"firebadnofire-bazzite\"" /etc/os-release
+            grep -Fqx "PRETTY_NAME=\"firebadnofire-bazzite\"" /etc/os-release
+            grep -Fqx "ID=bazzite" /etc/os-release
+            grep -Fqx "ID_LIKE=\"fedora\"" /etc/os-release
+            [[ "$(grep -c '^IMAGE_BUILD_DATE=' /usr/lib/os-release)" == 1 ]]
+            grep -Eq '^IMAGE_BUILD_DATE=[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' /usr/lib/os-release
+            grep -Fqx "IMAGE_BUILD_DATE=${IMAGE_BUILD_DATE}" /usr/lib/os-release
+            test -f /usr/share/wayland-sessions/hyprland.desktop
+            grep -qx "Exec=/usr/libexec/bazzite-firebadnofire-start-hyprland" \
+              /usr/share/wayland-sessions/hyprland.desktop
+            grep -qx "TryExec=/usr/bin/start-hyprland" \
+              /usr/share/wayland-sessions/hyprland.desktop
+            grep -qx "DesktopNames=Hyprland" \
+              /usr/share/wayland-sessions/hyprland.desktop
+            test -f /usr/lib/systemd/user/hyprland-session.target
+            test -f /usr/lib/systemd/user/graphical-session.target
+            test -f /usr/lib/systemd/user/xdg-desktop-portal.service
+            test -f /usr/lib/systemd/user/xdg-desktop-portal-hyprland.service
+            test -f /usr/lib/systemd/user/plasma-dolphin.service
+            grep -Fqx "BindsTo=graphical-session.target" \
+              /usr/lib/systemd/user/hyprland-session.target
+            grep -Fqx "After=graphical-session-pre.target graphical-session.target" \
+              /usr/lib/systemd/user/hyprland-session.target
+            ! grep -Fq "PropagatesStopTo=graphical-session.target" \
+              /usr/lib/systemd/user/hyprland-session.target
+            grep -Fqx "StopWhenUnneeded=yes" \
+              /usr/lib/systemd/user/graphical-session.target
+            grep -Fqx "Requisite=graphical-session.target" \
+              /usr/lib/systemd/user/xdg-desktop-portal.service
+            grep -Fqx "After=graphical-session.target" \
+              /usr/lib/systemd/user/xdg-desktop-portal.service
+            test -f /usr/share/xdg-desktop-portal/hyprland-portals.conf
+            test -f /usr/share/xdg-desktop-portal/portals/hyprland.portal
+            test -f /usr/share/dbus-1/services/org.kde.dolphin.FileManager1.service
+            grep -Fqx "default=hyprland;gtk" \
+              /usr/share/xdg-desktop-portal/hyprland-portals.conf
+            grep -Fqx "org.freedesktop.impl.portal.FileChooser=gtk" \
+              /usr/share/xdg-desktop-portal/hyprland-portals.conf
+            grep -Fq "org.freedesktop.impl.portal.ScreenCast" \
+              /usr/share/xdg-desktop-portal/portals/hyprland.portal
+            grep -Fqx "Name=org.freedesktop.FileManager1" \
+              /usr/share/dbus-1/services/org.kde.dolphin.FileManager1.service
+            grep -Fqx "DOWNLOAD=Downloads" /etc/xdg/user-dirs.defaults
+            test "$(systemctl is-enabled virtqemud.service)" = enabled
+            test "$(systemctl is-enabled podman.socket)" = enabled
+            test "$(systemctl is-enabled plasmalogin.service)" = enabled
+            test "$(readlink -f /etc/systemd/system/display-manager.service)" = \
+              /usr/lib/systemd/system/plasmalogin.service
+            ! ldd /usr/bin/looking-glass-client | grep -q "not found"
+          ' 2>&1 | tee output/image-inspection/contract.log
+          docker run --rm --entrypoint /usr/bin/bash "${LOCAL_IMAGE}" -c '
+            set -Eeuo pipefail
+            cat /usr/lib/os-release
+            echo
+            rpm -qa --qf "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n" | sort
+          ' > output/image-inspection/package-inventory.txt
+
+      - name: Prepare inspection artifact upload
+        if: always() && steps.inspect.outcome != 'skipped'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if command -v sudo >/dev/null; then
+            SUDO=sudo
+          elif [[ "$(id -u)" == 0 ]]; then
+            SUDO=""
+          else
+            echo "error: diagnostic upload setup requires sudo or container root" >&2
+            exit 1
+          fi
+          ${SUDO} apt-get install -y --no-install-recommends xz-utils
+          if command -v node >/dev/null && [[ "$(node --version)" == v24.* ]]; then
+            node_bin="$(command -v node)"
+          else
+            [[ "$(uname -m)" == x86_64 ]] || {
+              echo "error: the pinned Node.js binary requires an x86_64 runner" >&2
+              exit 1
+            }
+            readonly node_version=v24.22.2
+            readonly node_archive="node-${node_version}-linux-x64.tar.xz"
+            readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+            node_download="$(mktemp)"
+            trap 'rm -f -- "${node_download}"' EXIT
+            curl --fail --location --silent --show-error \
+              --output "${node_download}" \
+              "https://nodejs.org/dist/${node_version}/${node_archive}"
+            printf '%s  %s\n' "${node_sha256}" "${node_download}" | \
+              sha256sum --check --strict
+            ${SUDO} tar --extract --xz --file "${node_download}" \
+              --directory /usr/local --strip-components=1
+            node_bin=/usr/local/bin/node
+          fi
+          "${node_bin}" --version
+          dirname -- "${node_bin}" >> "${GITHUB_PATH:?}"
+
+      - name: Retain image inspection diagnostics
+        if: always() && steps.inspect.outcome != 'skipped'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+        with:
+          name: image-inspection-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/image-inspection/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up this run's loaded image
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if ! command -v docker >/dev/null || [[ -z "${LOCAL_IMAGE:-}" ]]; then
+            exit 0
+          fi
+          source bazzite-firebadnofire.env
+          [[ "${LOCAL_IMAGE}" == "localhost/${IMAGE_NAME}:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}" ]]
+          if ! role="$(docker image inspect "${LOCAL_IMAGE}" --format '{{index .Config.Labels "io.firebadnofire.ci.role"}}' 2>/dev/null)"; then
+            exit 0
+          fi
+          if [[ "$role" != ephemeral ]]; then
+            echo "warning: refusing to remove an unowned image tag: ${LOCAL_IMAGE}" >&2
+            exit 0
+          fi
+          docker image rm "${LOCAL_IMAGE}" || echo "warning: could not remove ${LOCAL_IMAGE}" >&2
+
+      - name: Release shared CI cleanup lease
+        if: always()
+        shell: bash
+        run: bash scripts/ci-gc-lease.sh release
