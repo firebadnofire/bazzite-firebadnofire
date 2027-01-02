@@ -1173,12 +1173,30 @@ one supported upstream definition exists and that DNF5 applies the override for
 only the Mesa and Mesa-source GPG-key locations to Terra's official
 `https://repos.fyralabs.com/terra$releasever-mesa/key.asc` (and `-mesa-source`)
 endpoints. It first requires each downloaded key to match the packaged local
-key byte-for-byte; missing keys or key rotations fail the build for review.
+key byte-for-byte. Each request has a 10-second connect timeout and a 30-second
+total timeout. Transient transfer errors and HTTP 408, 429, and 5xx responses
+(including 525) get up to four attempts with 1, 2, and 4 seconds of backoff.
+Failures report the URL, HTTP status, curl exit code, and attempt number.
+A missing packaged key or a byte mismatch fails immediately.
 The local files remain installed. Repo enablement, package `gpgcheck=1`, and the
 upstream metadata-signing setting are preserved (Fedora 45's current definition
 uses `repo_gpgcheck=0`). HTTPS certificate verification stays enabled.
 Subsequent depsolving depends on Terra's HTTPS endpoint and its key distribution,
 rather than a builder-local key file; no runner changes are needed.
+
+The source image already carries the public keys. Vendoring another copy would
+still leave osbuild's HTTPS consumer dependent on Terra unless the key were
+explicitly staged in the solver root and that path were tested with both disk
+formats. During rotation, compare the full primary fingerprints of the
+packaged and served keys with a separately authenticated Terra release
+announcement or signed maintainer record. Wait for the pinned Bazzite source
+and the HTTPS endpoint to agree, then rerun the image build. Keep the comparison
+in place throughout rotation.
+
+For validation without registry writes, push the candidate revision to
+`ci/phase4-final-image` with the branch's existing
+`phase4-final-image.yaml` workflow retained. Check the x86_64 build, image
+inspection, run-scoped image cleanup, and shared-lease release in Forgejo Actions.
 
 `build_files/validate-repo-keys.py` then checks every enabled section in
 the standard DNF5 definition directories (`/etc/yum.repos.d`,
