@@ -7,6 +7,7 @@ FROM quay.io/fedora/fedora-bootc:45@sha256:cc014fc68bcd8d171eaf289df9c2739eed90b
 RUN dnf5 -y --setopt=install_weak_deps=False install \
         anaconda-core \
         anaconda-dracut \
+        anaconda-install-img-deps \
         anaconda-tui \
         dracut-config-generic \
         dracut-network \
@@ -66,9 +67,6 @@ RUN set -Eeuo pipefail; \
     rm -f /usr/lib/systemd/system-generators/systemd-gpt-auto-generator; \
     ln -sfn /usr/lib/systemd/system/anaconda-shell@.service \
         /usr/lib/systemd/system/autovt@.service; \
-    install -d -m 0755 /usr/lib/systemd/logind.conf.d; \
-    printf '%s\n' '[Login]' 'ReserveVT=2' \
-        > /usr/lib/systemd/logind.conf.d/anaconda-shell.conf; \
     mkdir -p "$(realpath /root)"; \
     kernel="$(kernel-install list --json pretty | \
         jq -r '.[] | select(.has_kernel == true) | .version')"; \
@@ -86,6 +84,7 @@ RUN set -Eeuo pipefail; \
         /var/tmp/*; \
     python -c 'import locale; locale.setlocale(locale.LC_ALL, "en_US.UTF-8")'; \
     python -c 'import blivet; assert not blivet.missing_plugs, f"Missing storage plugins: {blivet.missing_plugs}"'; \
+    trap 'printf "Network installer image check failed: %s\n" "$BASH_COMMAND" >&2' ERR; \
     command -v anaconda; \
     command -v bootc; \
     command -v grub2-mkimage; \
@@ -96,6 +95,8 @@ RUN set -Eeuo pipefail; \
     command -v xorriso; \
     test -s /usr/lib/systemd/system/anaconda-tmux@.service; \
     test -s /usr/lib/systemd/system/anaconda-shell@.service; \
+    test -s /usr/lib/systemd/logind.conf.d/anaconda-logind.conf; \
+    test -s /etc/systemd/system/anaconda.target.wants/anaconda-shell@tty2.service; \
     for tty in tty1 ttyS0; do \
         test -s "/etc/systemd/system/anaconda.target.wants/anaconda-tmux@${tty}.service"; \
     done; \
