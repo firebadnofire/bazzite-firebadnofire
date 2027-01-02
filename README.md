@@ -1172,13 +1172,39 @@ of image construction, `build_files/fix-terra-mesa-keys.sh` verifies that only
 one supported upstream definition exists and that DNF5 applies the override for
 only the Mesa and Mesa-source GPG-key locations to Terra's official
 `https://repos.fyralabs.com/terra$releasever-mesa/key.asc` (and `-mesa-source`)
-endpoints. It first requires each downloaded key to match the packaged local
-key byte-for-byte; missing keys or key rotations fail the build for review.
+endpoints. It checks the packaged certificates against approved SHA-256 hashes
+and then requires each download to match its packaged certificate byte-for-byte.
+Each request has a 10-second connect timeout and a 30-second
+total timeout. Transient transfer errors and HTTP 408, 429, and 5xx responses
+(including 525) get up to four attempts with 1, 2, and 4 seconds of backoff.
+Failures report the URL, HTTP status, curl exit code, and attempt number.
+A missing key, an unapproved Fedora release, or a byte mismatch fails immediately.
 The local files remain installed. Repo enablement, package `gpgcheck=1`, and the
 upstream metadata-signing setting are preserved (Fedora 45's current definition
 uses `repo_gpgcheck=0`). HTTPS certificate verification stays enabled.
 Subsequent depsolving depends on Terra's HTTPS endpoint and its key distribution,
 rather than a builder-local key file; no runner changes are needed.
+
+The source image already carries the public keys. Vendoring another copy would
+still leave osbuild's HTTPS consumer dependent on Terra unless the key were
+explicitly staged in the solver root and that path were tested with both disk
+formats. During rotation, compare the full primary fingerprints of the
+packaged and served keys with a separately authenticated Terra release
+announcement or signed maintainer record. The initial Fedora 45 primary
+fingerprints, cross-checked against the keys from the digest-pinned Bazzite build,
+are `461B8A92F7EF6FB310A8BDF361814438AC41A2C2` for Mesa and
+`2E8BD1968DF5B5EB6BD31DDCBFDD9B79373C683D` for Mesa-source.
+Inspect the certificates with `gpg --show-keys --with-fingerprint --with-subkey-fingerprint`.
+Once the independently verified packaged and served certificates agree,
+calculate `sha256sum` on the packaged files, update the release-specific pins
+in `build_files/fix-terra-mesa-keys.sh` and the fingerprints here, and run
+validation before rollout. This review also applies when Bazzite changes Fedora
+major versions.
+
+For validation without registry writes, push the candidate revision to
+`ci/phase4-final-image` with the branch's existing
+`phase4-final-image.yaml` workflow retained. Check the x86_64 build, image
+inspection, run-scoped image cleanup, and shared-lease release in Forgejo Actions.
 
 `build_files/validate-repo-keys.py` then checks every enabled section in
 the standard DNF5 definition directories (`/etc/yum.repos.d`,

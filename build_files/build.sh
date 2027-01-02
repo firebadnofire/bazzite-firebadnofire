@@ -306,6 +306,7 @@ bash /ctx/fix-terra-mesa-keys.sh
 python3 /ctx/validate-repo-keys.py
 
 dnf5 clean all
-# SELinux tools can leave transient translation-service state in the image build root.
+# Fedora's libselinux tmpfiles rule creates the mcstransd socket directory.
+# Drop the build-time copy after all package operations. The rule recreates it on boot.
 rm -rf -- /run/setrans
 set +x
