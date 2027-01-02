@@ -59,7 +59,22 @@ download_key() {
 for suffix in mesa mesa-source; do
     key="/etc/pki/rpm-gpg/RPM-GPG-KEY-terra${releasever}-${suffix}"
     url="https://repos.fyralabs.com/terra${releasever}-${suffix}/key.asc"
+    # Pin the whole certificate, including subkeys, independently of the moving base.
+    case "${releasever}:${suffix}" in
+        45:mesa) expected_sha256=ed3cca237d4c284f9d510bea053a26467efbc7c461463e7eb6b10e8b7a6e48a7 ;;
+        45:mesa-source) expected_sha256=0c080bb454d6a4423993e1c68ab13bca2690fb0d76c5c61d95c870c5cc8e309d ;;
+        *)
+            printf 'error: no approved Terra key for Fedora %s (%s); review Terra key rotation\n' \
+                "${releasever}" "${suffix}" >&2
+            exit 1
+            ;;
+    esac
     test -s "${key}" || { echo "error: missing packaged Terra key: ${key}" >&2; exit 1; }
+    if ! sha256sum --check --strict --status <<< "${expected_sha256}  ${key}"; then
+        printf 'error: packaged Terra key %s differs from approved SHA-256 %s; review Terra key rotation\n' \
+            "${key}" "${expected_sha256}" >&2
+        exit 1
+    fi
     download_key "${url}"
     cmp "${key}" "${temporary_key}" || {
         echo "error: ${url} differs from packaged ${key}; review Terra key rotation" >&2
