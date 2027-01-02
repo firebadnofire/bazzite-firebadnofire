@@ -851,6 +851,7 @@ if not re.fullmatch(
     )
 for required in (
     "anaconda-core",
+    "anaconda-install-img-deps",
     "anaconda-tui",
     "dracut-network",
     "glibc-langpack-en",

@@ -327,17 +327,29 @@ jobs:
             exit 1
           fi
           ${SUDO} apt-get install -y --no-install-recommends xz-utils
-          readonly node_version=v24.22.2
-          readonly node_archive="node-${node_version}-linux-x64.tar.xz"
-          readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
-          curl --fail --location --silent --show-error \
-            --output "/tmp/${node_archive}" \
-            "https://nodejs.org/dist/${node_version}/${node_archive}"
-          printf '%s  %s\n' "${node_sha256}" "/tmp/${node_archive}" | \
-            sha256sum --check --strict
-          ${SUDO} tar --extract --xz --file "/tmp/${node_archive}" \
-            --directory /usr/local --strip-components=1
-          node --version
+          if command -v node >/dev/null && [[ "$(node --version)" == v24.* ]]; then
+            node_bin="$(command -v node)"
+          else
+            [[ "$(uname -m)" == x86_64 ]] || {
+              echo "error: the pinned Node.js binary requires an x86_64 runner" >&2
+              exit 1
+            }
+            readonly node_version=v24.22.2
+            readonly node_archive="node-${node_version}-linux-x64.tar.xz"
+            readonly node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+            node_download="$(mktemp)"
+            trap 'rm -f -- "${node_download}"' EXIT
+            curl --fail --location --silent --show-error \
+              --output "${node_download}" \
+              "https://nodejs.org/dist/${node_version}/${node_archive}"
+            printf '%s  %s\n' "${node_sha256}" "${node_download}" | \
+              sha256sum --check --strict
+            ${SUDO} tar --extract --xz --file "${node_download}" \
+              --directory /usr/local --strip-components=1
+            node_bin=/usr/local/bin/node
+          fi
+          "${node_bin}" --version
+          dirname -- "${node_bin}" >> "${GITHUB_PATH:?}"
 
       - name: Retain image inspection diagnostics
         if: always() && steps.inspect.outcome != 'skipped'
