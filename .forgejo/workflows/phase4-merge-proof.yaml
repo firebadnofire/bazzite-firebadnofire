@@ -1,0 +1,48 @@
+name: Validate the final Bazzite review without publication
+on:
+  push:
+    branches:
+      - ci/phase4-final-static
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate the exact signed revision
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          root=()
+          if [[ "$(id -u)" != 0 ]]; then root=(sudo -n); fi
+          "${root[@]}" apt-get update
+          "${root[@]}" apt-get install -y --no-install-recommends ca-certificates git python3-toml python3-yaml ripgrep shellcheck
+          git init .
+          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_SHA:?}"
+          git checkout --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          bash scripts/validate-static.sh
+      - name: Exercise the production Node.js bootstrap on the runner image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$(id -u)" != 0 ]]; then SUDO="sudo -n"; else SUDO=""; fi
+          export SUDO
+          ${SUDO} apt-get install -y --no-install-recommends curl xz-utils
+          python3 - <<'PY' | bash -Eeuo pipefail
+          from pathlib import Path
+          import yaml
+          workflow = yaml.safe_load(Path('.forgejo/workflows/build-net.yml').read_text())
+          step = next(step for step in workflow['jobs']['release']['steps'] if step['name'] == 'Bootstrap release tooling')
+          source = step['run']
+          start = source.index('if command -v node ')
+          end = source.index('docker info', start)
+          print(source[start:end])
+          PY
+      - name: Verify the exported Node.js runtime
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(node --version)" == v24.* ]]
+          node --version
